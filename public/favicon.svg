@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="skyGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0288D1"/>
+    </linearGradient>
+    <linearGradient id="orangeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF9E44"/>
+      <stop offset="100%" stop-color="#F47F16"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded Squircle App Icon Background -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bgGrad)"/>
+  <rect x="5" y="5" width="118" height="118" rx="27" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+
+  <!-- Two-Tone Brand Accent Ring (Oasis Sky Blue + Oasis Orange) -->
+  <path d="M 25.5 91.0 A 47 47 0 0 1 91.0 25.5" fill="none" stroke="url(#skyGrad)" stroke-width="7.5" stroke-linecap="round"/>
+  <path d="M 102.5 37.0 A 47 47 0 0 1 37.0 102.5" fill="none" stroke="url(#orangeGrad)" stroke-width="7.5" stroke-linecap="round"/>
+
+  <!-- Rising Call Analytics Bars (Top-Right Quadrant) -->
+  <rect x="64" y="48" width="6.5" height="14" rx="3.25" fill="#29B6F6"/>
+  <rect x="74" y="42" width="6.5" height="20" rx="3.25" fill="#F47F16"/>
+  <rect x="84" y="36" width="6.5" height="26" rx="3.25" fill="#10B981"/>
+
+  <!-- Crisp Classic Phone Handset -->
+  <g transform="translate(26, 30) scale(2.9)">
+    <path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z" fill="#FFFFFF"/>
+  </g>
+</svg>

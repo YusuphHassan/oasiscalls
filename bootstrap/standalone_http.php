@@ -2,9 +2,12 @@
 
 declare(strict_types=1);
 
+date_default_timezone_set(getenv('APP_TIMEZONE') ?: 'Africa/Dar_es_Salaam');
+
 require_once __DIR__ . '/standalone.php';
 require_once __DIR__ . '/external_api.php';
 require_once __DIR__ . '/portal_auth.php';
+require_once __DIR__ . '/report_export.php';
 
 use CallsCloudStandalone\PortalEngine;
 
@@ -53,24 +56,55 @@ $plans = PortalEngine::getSubscriptionPlans();
 // Web Portal Interactive Actions (POST / Download)
 // =========================================================================
 
-if ($method === 'GET' && $uri === '/reports/export-csv') {
-    header('Content-Type: text/csv; charset=utf-8');
-    header('Content-Disposition: attachment; filename="oasis_call_reports_' . date('Ymd_His') . '.csv"');
-    $out = fopen('php://output', 'w');
-    fputcsv($out, ['ID', 'ClientPhone', 'ContactName', 'CallType', 'DurationSeconds', 'FormattedDuration', 'SimSlot', 'Agent', 'Status', 'Disposition', 'Note', 'Timestamp']);
-    $rows = $pdo->query("
+if ($method === 'GET' && ($uri === '/reports/export-csv' || $uri === '/reports/export-pdf')) {
+    $expRange = trim((string) ($_GET['range'] ?? 'all'));
+    $expFrom = trim((string) ($_GET['date_from'] ?? ''));
+    $expTo = trim((string) ($_GET['date_to'] ?? ''));
+    if ($expRange === '' && ($expFrom !== '' || $expTo !== '')) {
+        $expRange = 'custom';
+    }
+    $expFilter = trim((string) ($_GET['filter'] ?? 'all'));
+    $expQuery = trim((string) ($_GET['q'] ?? ''));
+    $expAgentId = (isset($_GET['agent_id']) && $_GET['agent_id'] !== '') ? (int) $_GET['agent_id'] : null;
+
+    $expWindow = oasisResolveDateWindow($expRange, $expFrom, $expTo);
+    $allExportRows = $pdo->query("
         SELECT c.*, a.name AS agent_name FROM call_logs c
         LEFT JOIN agents a ON a.id = c.agent_id
         WHERE c.tenant_id = {$tenantId} ORDER BY c.call_timestamp DESC
     ")->fetchAll();
-    foreach ($rows as $r) {
-        $sec = (int) $r['call_timestamp'] > 20000000000 ? (int) floor($r['call_timestamp'] / 1000) : (int) $r['call_timestamp'];
+    $filteredExportRows = oasisFilterCalls($allExportRows, $expWindow, $expFilter, $expQuery, $expAgentId);
+
+    if ($uri === '/reports/export-pdf') {
+        $exportAgents = $pdo->query("SELECT * FROM agents WHERE tenant_id = {$tenantId} ORDER BY id ASC")->fetchAll();
+        $exportMetrics = $engine->computePeriodMetrics($filteredExportRows);
+        $exportAgentBreakdown = oasisComputeAgentBreakdown($exportAgents, $filteredExportRows);
+        oasisRenderPdfReportPage(
+            $tenant,
+            $currentUser,
+            $expWindow,
+            $filteredExportRows,
+            $exportMetrics,
+            $exportAgentBreakdown,
+            $expFilter,
+            $expQuery,
+            $expAgentId
+        );
+    }
+
+    $fileTag = preg_replace('/[^a-zA-Z0-9_-]+/', '_', $expWindow['range'] . ($expWindow['date_from'] ? '_' . $expWindow['date_from'] : '')) ?: 'all';
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="oasis_call_reports_' . $fileTag . '_' . date('Ymd_His') . '.csv"');
+    $out = fopen('php://output', 'w');
+    fputcsv($out, ['ID', 'Date', 'Time', 'ClientPhone', 'ContactName', 'CallType', 'DurationSeconds', 'FormattedDuration', 'SimSlot', 'Agent', 'Status', 'Disposition', 'Note']);
+    foreach ($filteredExportRows as $r) {
+        $sec = oasisCallTimestampSec($r);
         fputcsv($out, [
-            $r['id'], $r['client_phone'], $r['contact_name'], $r['call_type'],
+            $r['id'], date('Y-m-d', $sec), date('H:i:s', $sec), $r['client_phone'], $r['contact_name'], $r['call_type'],
             $r['duration_seconds'], PortalEngine::formatDuration((int) $r['duration_seconds']),
             $r['sim_slot_label'], $r['agent_name'] ?: 'Agent',
             ((int) $r['is_resolved'] === 1 ? 'Resolved' : 'Never Attended'),
-            $r['disposition_tag'], $r['note'], gmdate('Y-m-d H:i:s', $sec),
+            $r['disposition_tag'], $r['note'],
         ]);
     }
     fclose($out);
@@ -394,8 +428,12 @@ ob_start(function (string $html) use ($csrfToken): string {
 
 $activeTab = $_GET['tab'] ?? 'summary';
 $reportFilter = $_GET['filter'] ?? 'all';
-$dateScope = $_GET['range'] ?? 'all';
+$rawRangeParam = trim((string) ($_GET['range'] ?? ''));
+$dateFromParam = trim((string) ($_GET['date_from'] ?? ''));
+$dateToParam = trim((string) ($_GET['date_to'] ?? ''));
+$agentFilterId = (isset($_GET['agent_id']) && $_GET['agent_id'] !== '') ? (int) $_GET['agent_id'] : null;
 $searchQuery = trim((string) ($_GET['q'] ?? ''));
+$showAllReportRows = (($_GET['limit'] ?? '') === 'all');
 
 $flashStatus = $_SESSION['flash_status'] ?? null;
 $flashError = $_SESSION['flash_error'] ?? null;
@@ -445,36 +483,62 @@ $scheme = (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) ? $_SERVER['HTTP_X_FORWARD
 $hostHeader = $_SERVER['HTTP_HOST'] ?? 'localhost:8000';
 $portalBaseUrl = $scheme . '://' . $hostHeader;
 
-// Time Windows
+// Time Windows (Today, Yesterday, Last 7 Days for side-by-side comparison cards)
 $todayStart = strtotime('today 00:00:00');
 $todayEnd = strtotime('today 23:59:59');
 $yesterdayStart = strtotime('yesterday 00:00:00');
 $yesterdayEnd = strtotime('yesterday 23:59:59');
-$lastWeekStart = strtotime('-7 days 00:00:00', $yesterdayStart);
-$lastWeekEnd = strtotime('-1 day 23:59:59', $yesterdayStart);
+$lastWeekStart = strtotime('-6 days 00:00:00');
+$lastWeekEnd = $todayEnd;
 
 $todayCalls = [];
 $yesterdayCalls = [];
 $lastWeekCalls = [];
 $neverAttendedCalls = [];
-$hourlyBuckets = array_fill(0, 24, 0);
 
 foreach ($allCalls as $call) {
-    $ts = (int) $call['call_timestamp'];
-    $tsSec = $ts > 20000000000 ? (int) floor($ts / 1000) : $ts;
+    $tsSec = oasisCallTimestampSec($call);
 
     if ($tsSec >= $todayStart && $tsSec <= $todayEnd) {
         $todayCalls[] = $call;
     } elseif ($tsSec >= $yesterdayStart && $tsSec <= $yesterdayEnd) {
         $yesterdayCalls[] = $call;
-    } elseif ($tsSec >= $lastWeekStart && $tsSec <= $lastWeekEnd) {
+    }
+    if ($tsSec >= $lastWeekStart && $tsSec <= $lastWeekEnd) {
         $lastWeekCalls[] = $call;
     }
 
     if ((int) $call['is_resolved'] === 0 && in_array($call['call_type'], ['MISSED', 'REJECTED'], true)) {
         $neverAttendedCalls[] = $call;
     }
+}
 
+// Resolve Active Date Window (shared across Executive Dashboard & Call Reports)
+if ($rawRangeParam !== '') {
+    $effectiveRange = $rawRangeParam;
+} elseif ($dateFromParam !== '' || $dateToParam !== '') {
+    $effectiveRange = 'custom';
+} elseif ($activeTab === 'summary') {
+    $effectiveRange = count($todayCalls) > 0 ? 'today' : 'all';
+} else {
+    $effectiveRange = 'all';
+}
+
+$activeWindow = oasisResolveDateWindow($effectiveRange, $dateFromParam, $dateToParam);
+$dateScope = $activeWindow['range'];
+$dateFromValue = $activeWindow['date_from'] ?: date('Y-m-d');
+$dateToValue = $activeWindow['date_to'] ?: date('Y-m-d');
+
+// Dynamic Dashboard Slice (changes summary, charts, leaderboard & stream when date changes!)
+$dashboardCalls = oasisFilterCalls($allCalls, $activeWindow, 'all', '', $agentFilterId);
+$dashboardMetrics = $engine->computePeriodMetrics($dashboardCalls);
+$dashboardIncomingDur = PortalEngine::formatDuration((int) $dashboardMetrics['incoming_duration_seconds']);
+$dashboardOutgoingDur = PortalEngine::formatDuration((int) $dashboardMetrics['outgoing_duration_seconds']);
+$dashboardAgentLeaderboard = oasisComputeAgentBreakdown($agents, $dashboardCalls);
+
+$hourlyBuckets = array_fill(0, 24, 0);
+foreach ($dashboardCalls as $call) {
+    $tsSec = oasisCallTimestampSec($call);
     $hour = (int) date('G', $tsSec);
     if ($hour >= 0 && $hour < 24) {
         $hourlyBuckets[$hour]++;
@@ -487,9 +551,9 @@ $yesterdayMetrics = $engine->computePeriodMetrics($yesterdayCalls);
 $lastWeekMetrics = $engine->computePeriodMetrics($lastWeekCalls);
 
 $periodCards = [
-    ['title' => 'Today', 'subtitle' => date('d M Y', $todayStart), 'accent' => 'sky', 'metrics' => $todayMetrics],
-    ['title' => 'Yesterday', 'subtitle' => date('d M Y', $yesterdayStart), 'accent' => 'orange', 'metrics' => $yesterdayMetrics],
-    ['title' => 'Last Week', 'subtitle' => date('d', $lastWeekStart) . ' – ' . date('d M Y', $lastWeekEnd), 'accent' => 'sky', 'metrics' => $lastWeekMetrics],
+    ['title' => 'Today', 'subtitle' => date('d M Y', $todayStart), 'accent' => 'sky', 'range' => 'today', 'metrics' => $todayMetrics],
+    ['title' => 'Yesterday', 'subtitle' => date('d M Y', $yesterdayStart), 'accent' => 'orange', 'range' => 'yesterday', 'metrics' => $yesterdayMetrics],
+    ['title' => 'Last 7 Days', 'subtitle' => date('d M', $lastWeekStart) . ' – ' . date('d M Y', $lastWeekEnd), 'accent' => 'sky', 'range' => 'last_7_days', 'metrics' => $lastWeekMetrics],
 ];
 
 // Group Never Attended by Caller
@@ -516,37 +580,28 @@ foreach ($neverAttendedCalls as $mc) {
     }
 }
 
-// Filtered Report Rows
-$filteredReportRows = array_values(array_filter($allCalls, function (array $c) use ($reportFilter, $dateScope, $searchQuery, $todayStart, $todayEnd, $yesterdayStart, $yesterdayEnd, $lastWeekStart, $lastWeekEnd): bool {
-    $ts = (int) $c['call_timestamp'];
-    $sec = $ts > 20000000000 ? (int) floor($ts / 1000) : $ts;
-    if ($dateScope === 'today' && !($sec >= $todayStart && $sec <= $todayEnd)) return false;
-    if ($dateScope === 'yesterday' && !($sec >= $yesterdayStart && $sec <= $yesterdayEnd)) return false;
-    if ($dateScope === 'last_week' && !($sec >= $lastWeekStart && $sec <= $lastWeekEnd)) return false;
+// Filtered Report Rows + Metrics (used by Call Reports tab, preserving custom date + agent + search)
+$filteredReportRows = oasisFilterCalls($allCalls, $activeWindow, $reportFilter, $searchQuery, $agentFilterId);
+$reportMetrics = $engine->computePeriodMetrics($filteredReportRows);
+$reportIncomingDur = PortalEngine::formatDuration((int) $reportMetrics['incoming_duration_seconds']);
+$reportOutgoingDur = PortalEngine::formatDuration((int) $reportMetrics['outgoing_duration_seconds']);
 
-    $type = strtoupper((string) $c['call_type']);
-    $dur = (int) $c['duration_seconds'];
-    $resolved = (int) $c['is_resolved'] === 1;
-
-    $matchesFilter = match ($reportFilter) {
-        'incoming' => $type === 'INCOMING',
-        'outgoing' => $type === 'OUTGOING',
-        'missed' => $type === 'MISSED',
-        'rejected' => $type === 'REJECTED',
-        'never_attended' => !$resolved && in_array($type, ['MISSED', 'REJECTED'], true),
-        'not_pickup' => $type === 'OUTGOING' && $dur === 0 && ($c['disposition_tag'] ?? '') !== 'Cancelled',
-        'connected' => $dur > 0,
-        default => true,
-    };
-    if (!$matchesFilter) return false;
-
-    if ($searchQuery !== '') {
-        $haystack = strtolower(($c['contact_name'] ?? '') . ' ' . $c['client_phone'] . ' ' . ($c['disposition_tag'] ?? '') . ' ' . ($c['note'] ?? '') . ' ' . ($c['agent_name'] ?? ''));
-        if (strpos($haystack, strtolower($searchQuery)) === false) return false;
-    }
-
-    return true;
-}));
+$dashboardExportQuery = oasisBuildQuery([
+    'range' => $activeWindow['range'],
+    'date_from' => $activeWindow['range'] === 'custom' ? $activeWindow['date_from'] : '',
+    'date_to' => $activeWindow['range'] === 'custom' ? $activeWindow['date_to'] : '',
+    'agent_id' => $agentFilterId,
+    'from_tab' => 'summary',
+]);
+$reportExportQuery = oasisBuildQuery([
+    'range' => $activeWindow['range'],
+    'date_from' => $activeWindow['range'] === 'custom' ? $activeWindow['date_from'] : '',
+    'date_to' => $activeWindow['range'] === 'custom' ? $activeWindow['date_to'] : '',
+    'filter' => $reportFilter,
+    'agent_id' => $agentFilterId,
+    'q' => $searchQuery,
+    'from_tab' => 'reports',
+]);
 
 $unattendedMissedCount = count($neverAttendedCalls);
 $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_uuid'])));
@@ -557,6 +612,12 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title><?= htmlspecialchars($tenant['name']) ?> — Oasis Call Intelligence</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="icon" type="image/x-icon" href="/favicon.ico">
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+    <meta name="theme-color" content="#0F172A">
     <script>
         (function() {
             const saved = localStorage.getItem('oasis_theme');
@@ -746,54 +807,312 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
             <?php endif; ?>
 
             <?php if ($activeTab === 'summary'): ?>
-                <!-- 1. Hero KPI Row -->
-                <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
-                    <div class="glass-card rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 relative overflow-hidden">
-                        <div class="absolute top-0 right-0 w-24 h-24 bg-[#29B6F6]/10 rounded-bl-full"></div>
-                        <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Total Tracked Calls</p>
-                        <div class="mt-2 flex items-baseline gap-2.5">
-                            <span class="text-3xl font-extrabold text-[#1A1D21] dark:text-white"><?= $allMetrics['total_calls'] ?></span>
-                            <span class="text-xs font-bold text-[#29B6F6]"><?= $allMetrics['unique_clients'] ?> unique clients</span>
+                <?php
+                $drillParams = [
+                    'tab' => 'reports',
+                    'range' => $activeWindow['range'],
+                    'date_from' => $activeWindow['range'] === 'custom' ? $activeWindow['date_from'] : '',
+                    'date_to' => $activeWindow['range'] === 'custom' ? $activeWindow['date_to'] : '',
+                    'agent_id' => $agentFilterId,
+                ];
+                $drillUrl = fn (string $f): string => '/?' . oasisBuildQuery(array_merge($drillParams, ['filter' => $f]));
+                $dashPresets = [
+                    'today' => 'Today',
+                    'yesterday' => 'Yesterday',
+                    'last_7_days' => 'Last 7 Days',
+                    'this_month' => 'This Month',
+                    'last_30_days' => 'Last 30 Days',
+                    'all' => 'All Time',
+                ];
+                ?>
+
+                <!-- 0. Top Dashboard Date Filter & Export Controls ("Pale Juu") -->
+                <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-4 shadow-sm space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <?php foreach ($dashPresets as $pKey => $pLabel):
+                                $pUrl = '/?' . oasisBuildQuery(['tab' => 'summary', 'range' => $pKey, 'agent_id' => $agentFilterId]);
+                                $isCurrent = ($dateScope === $pKey) || ($pKey === 'last_7_days' && $dateScope === 'last_week');
+                            ?>
+                                <a href="<?= htmlspecialchars($pUrl) ?>"
+                                   class="px-3 py-1.5 rounded-xl text-xs font-bold transition <?= $isCurrent
+                                       ? 'bg-[#29B6F6] text-white shadow-sm'
+                                       : 'bg-slate-100 dark:bg-[#1A2232] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700' ?>">
+                                    <?= $pLabel ?>
+                                </a>
+                            <?php endforeach; ?>
+                            <button type="button" onclick="toggleDashCustomDate()"
+                                    class="px-3 py-1.5 rounded-xl text-xs font-bold transition <?= $dateScope === 'custom'
+                                        ? 'bg-[#F47F16] text-white shadow-sm'
+                                        : 'bg-orange-500/10 text-[#F47F16] hover:bg-[#F47F16] hover:text-white' ?>">
+                                Custom Date
+                            </button>
                         </div>
-                        <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">Today: <strong class="text-[#1A1D21] dark:text-white"><?= $todayMetrics['total_calls'] ?></strong> • Yesterday: <strong><?= $yesterdayMetrics['total_calls'] ?></strong></p>
+
+                        <div class="flex flex-wrap items-center gap-2">
+                            <a href="/reports/export-pdf?<?= htmlspecialchars($dashboardExportQuery) ?>" target="_blank"
+                               class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#F47F16] hover:bg-orange-600 text-white text-xs font-bold shadow-sm transition">
+                                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                                Export PDF
+                            </a>
+                            <a href="/reports/export-csv?<?= htmlspecialchars($dashboardExportQuery) ?>"
+                               class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#1A2232] hover:bg-[#29B6F6] hover:text-white text-slate-700 dark:text-slate-200 text-xs font-bold transition">
+                                Export CSV
+                            </a>
+                        </div>
                     </div>
 
-                    <div class="glass-card rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 relative overflow-hidden">
-                        <div class="absolute top-0 right-0 w-24 h-24 bg-emerald-500/10 rounded-bl-full"></div>
-                        <p class="text-xs font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">Connected Calls</p>
-                        <div class="mt-2 flex items-baseline gap-2.5">
-                            <span class="text-3xl font-extrabold text-emerald-600 dark:text-emerald-400"><?= $allMetrics['connected_calls'] ?></span>
-                            <span class="text-xs font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"><?= $allMetrics['connect_rate_percent'] ?>% rate</span>
+                    <!-- Custom Date Range & Agent Filter Row -->
+                    <form method="GET" action="/" id="dashCustomDateForm" class="<?= $dateScope === 'custom' || count($agents) > 1 ? 'flex' : 'hidden' ?> flex-wrap items-end gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                        <input type="hidden" name="tab" value="summary">
+                        <input type="hidden" name="range" id="dashRangeHidden" value="custom">
+                        <div>
+                            <label class="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">From Date</label>
+                            <input type="date" name="date_from" value="<?= htmlspecialchars($dateFromValue) ?>"
+                                   class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-1.5 text-xs font-semibold">
                         </div>
-                        <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">Inbound: <strong><?= $allMetrics['incoming'] ?></strong> • Outbound: <strong><?= $allMetrics['outgoing'] ?></strong></p>
-                    </div>
-
-                    <div class="glass-card rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 relative overflow-hidden">
-                        <div class="absolute top-0 right-0 w-24 h-24 bg-[#F47F16]/10 rounded-bl-full"></div>
-                        <p class="text-xs font-semibold uppercase tracking-wider text-[#F47F16]">Total Talk Time</p>
-                        <div class="mt-2">
-                            <span class="text-3xl font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($allMetrics['call_duration']) ?></span>
+                        <div>
+                            <label class="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">To Date</label>
+                            <input type="date" name="date_to" value="<?= htmlspecialchars($dateToValue) ?>"
+                                   class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-1.5 text-xs font-semibold">
                         </div>
-                        <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">Working hours span: <strong><?= htmlspecialchars($allMetrics['working_hours']) ?></strong></p>
-                    </div>
-
-                    <a href="/?tab=missed" class="glass-card block rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 hover:border-rose-500/60 p-5 relative overflow-hidden">
-                        <div class="absolute top-0 right-0 w-24 h-24 bg-rose-500/10 rounded-bl-full"></div>
-                        <p class="text-xs font-semibold uppercase tracking-wider text-rose-500">Never Attended Queue</p>
-                        <div class="mt-2 flex items-baseline gap-2.5">
-                            <span class="text-3xl font-extrabold text-rose-500"><?= $unattendedMissedCount ?></span>
-                            <span class="text-xs font-semibold text-rose-400"><?= $allMetrics['not_pickup_by_client'] ?> not picked up</span>
+                        <?php if (count($agents) > 1): ?>
+                        <div>
+                            <label class="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">Agent / Device</label>
+                            <select name="agent_id" class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-1.5 text-xs font-semibold">
+                                <option value="">All Agents</option>
+                                <?php foreach ($agents as $ag): ?>
+                                    <option value="<?= (int) $ag['id'] ?>" <?= $agentFilterId === (int) $ag['id'] ? 'selected' : '' ?>><?= htmlspecialchars($ag['name']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
                         </div>
-                        <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">Click to recover missed calls &rarr;</p>
-                    </a>
+                        <?php endif; ?>
+                        <button type="submit" class="px-4 py-1.5 rounded-xl bg-[#29B6F6] hover:bg-[#0288D1] text-white text-xs font-bold shadow-sm transition">Apply Date</button>
+                        <span class="text-xs text-slate-500 dark:text-slate-400 ml-auto">
+                            Showing: <strong class="text-[#1A1D21] dark:text-white"><?= htmlspecialchars($activeWindow['label']) ?></strong> (<?= htmlspecialchars($activeWindow['subtitle']) ?>)
+                        </span>
+                    </form>
                 </div>
 
-                <!-- 2. Period Comparison Matrix: All 13 Call Analytics Reports (Today | Yesterday | Last Week) -->
+                <!-- 1. Executive Call Summary Matrix (Top — Exact 10-Card Layout) + Call Outcome Mix -->
+                <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                    <!-- Left: 10-Card Call Summary Grid -->
+                    <div class="lg:col-span-7 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 shadow-sm">
+                        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+                            <div>
+                                <h2 class="text-base font-extrabold text-[#1A1D21] dark:text-white">Call Summary</h2>
+                                <p class="text-xs text-slate-500 dark:text-slate-400">
+                                    <?= htmlspecialchars($activeWindow['label']) ?> • <?= htmlspecialchars($activeWindow['subtitle']) ?> • Click any metric to inspect calls
+                                </p>
+                            </div>
+                            <span class="px-2.5 py-1 rounded-lg bg-sky-500/10 text-[#0288D1] dark:text-[#29B6F6] text-xs font-bold">
+                                <?= $dashboardMetrics['connect_rate_percent'] ?>% Connected
+                            </span>
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-3">
+                            <!-- Row 1: Total Calls | Call Duration -->
+                            <a href="<?= htmlspecialchars($drillUrl('all')) ?>" class="glass-card p-4 rounded-2xl bg-[#F8FAFC] dark:bg-[#1A2232] border border-slate-200/70 dark:border-slate-700/60 hover:border-[#29B6F6]">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['total_calls'] ?></div>
+                                <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">Total Calls</div>
+                            </a>
+                            <a href="<?= htmlspecialchars($drillUrl('connected')) ?>" class="glass-card p-4 rounded-2xl bg-[#F8FAFC] dark:bg-[#1A2232] border border-slate-200/70 dark:border-slate-700/60 hover:border-[#29B6F6]">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= htmlspecialchars((string) $dashboardMetrics['call_duration']) ?></div>
+                                <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">Call Duration</div>
+                            </a>
+
+                            <!-- Row 2: Incoming | Incoming Duration -->
+                            <a href="<?= htmlspecialchars($drillUrl('incoming')) ?>" class="glass-card p-4 rounded-2xl bg-emerald-50/75 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/25 hover:border-emerald-500">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['incoming'] ?></div>
+                                <div class="text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-1">&#8601; Incoming</div>
+                            </a>
+                            <a href="<?= htmlspecialchars($drillUrl('incoming')) ?>" class="glass-card p-4 rounded-2xl bg-emerald-50/75 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/25 hover:border-emerald-500">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= htmlspecialchars($dashboardIncomingDur) ?></div>
+                                <div class="text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-1">&#8601; Incoming Duration</div>
+                            </a>
+
+                            <!-- Row 3: Outgoing | Outgoing Duration -->
+                            <a href="<?= htmlspecialchars($drillUrl('outgoing')) ?>" class="glass-card p-4 rounded-2xl bg-orange-50/75 dark:bg-orange-500/10 border border-orange-200/80 dark:border-orange-500/25 hover:border-[#F47F16]">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['outgoing'] ?></div>
+                                <div class="text-xs font-bold text-amber-700 dark:text-[#F47F16] mt-1">&#8598; Outgoing</div>
+                            </a>
+                            <a href="<?= htmlspecialchars($drillUrl('outgoing')) ?>" class="glass-card p-4 rounded-2xl bg-orange-50/75 dark:bg-orange-500/10 border border-orange-200/80 dark:border-orange-500/25 hover:border-[#F47F16]">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= htmlspecialchars($dashboardOutgoingDur) ?></div>
+                                <div class="text-xs font-bold text-amber-700 dark:text-[#F47F16] mt-1">&#8598; Outgoing Duration</div>
+                            </a>
+
+                            <!-- Row 4: Missed | Rejected -->
+                            <a href="<?= htmlspecialchars($drillUrl('missed')) ?>" class="glass-card p-4 rounded-2xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/25 hover:border-rose-500">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['missed'] ?></div>
+                                <div class="text-xs font-bold text-rose-700 dark:text-rose-400 mt-1">Missed</div>
+                            </a>
+                            <a href="<?= htmlspecialchars($drillUrl('rejected')) ?>" class="glass-card p-4 rounded-2xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/25 hover:border-rose-500">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['rejected'] ?></div>
+                                <div class="text-xs font-bold text-rose-700 dark:text-rose-400 mt-1">Rejected</div>
+                            </a>
+
+                            <!-- Row 5: Never Attended | Not Pickup by Client -->
+                            <a href="<?= htmlspecialchars($drillUrl('never_attended')) ?>" class="glass-card p-4 rounded-2xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/25 hover:border-rose-500">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['never_attended'] ?></div>
+                                <div class="text-xs font-bold text-rose-700 dark:text-rose-400 mt-1">Never Attended</div>
+                            </a>
+                            <a href="<?= htmlspecialchars($drillUrl('not_pickup')) ?>" class="glass-card p-4 rounded-2xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/25 hover:border-rose-500">
+                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['not_pickup_by_client'] ?></div>
+                                <div class="text-xs font-bold text-rose-700 dark:text-rose-400 mt-1">Not Pickup by Client</div>
+                            </a>
+                        </div>
+                    </div>
+
+                    <!-- Right: Selected Period Call Outcome Mix & Productivity KPIs -->
+                    <div class="lg:col-span-5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 shadow-sm flex flex-col justify-between gap-4">
+                        <div>
+                            <div class="flex items-center justify-between mb-1">
+                                <h3 class="text-base font-extrabold text-[#1A1D21] dark:text-white">Call Outcome Mix</h3>
+                                <span class="text-xs font-semibold text-slate-400"><?= htmlspecialchars($activeWindow['label']) ?></span>
+                            </div>
+                            <p class="text-xs text-slate-500 dark:text-slate-400 mb-4">Incoming vs Outgoing vs Missed/Rejected</p>
+                            <div class="h-52"><canvas id="callMixChart"></canvas></div>
+                        </div>
+
+                        <div class="grid grid-cols-3 gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800 text-center">
+                            <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
+                                <p class="text-lg font-extrabold text-[#0288D1] dark:text-[#29B6F6]"><?= (int) $dashboardMetrics['connected_calls'] ?></p>
+                                <p class="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">Connected</p>
+                            </div>
+                            <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
+                                <p class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $dashboardMetrics['unique_clients'] ?></p>
+                                <p class="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">Unique Clients</p>
+                            </div>
+                            <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
+                                <p class="text-sm font-extrabold text-[#F47F16] mt-0.5"><?= htmlspecialchars((string) $dashboardMetrics['working_hours']) ?></p>
+                                <p class="text-[11px] text-slate-500 dark:text-slate-400 font-semibold mt-0.5">Working Span</p>
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-center text-xs">
+                            <div><p class="font-bold text-emerald-500"><?= (int) $dashboardMetrics['incoming'] ?></p><p class="text-slate-400">Inbound</p></div>
+                            <div><p class="font-bold text-[#F47F16]"><?= (int) $dashboardMetrics['outgoing'] ?></p><p class="text-slate-400">Outbound</p></div>
+                            <div><p class="font-bold text-rose-500"><?= (int) ($dashboardMetrics['missed'] + $dashboardMetrics['rejected']) ?></p><p class="text-slate-400">Missed / Rej</p></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 2. Hourly Activity Chart + Dynamic Agent Leaderboard (updates with selected date!) -->
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                    <div class="lg:col-span-2 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
+                        <div class="flex items-center justify-between mb-4">
+                            <div>
+                                <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Hourly Call Activity (24h)</h3>
+                                <p class="text-xs text-slate-500 dark:text-slate-400">Filtered for <strong><?= htmlspecialchars($activeWindow['label']) ?></strong> (<?= htmlspecialchars($activeWindow['subtitle']) ?>) • Peak hour in Oasis Orange</p>
+                            </div>
+                        </div>
+                        <div class="h-60"><canvas id="dashboardHourlyChart"></canvas></div>
+                    </div>
+
+                    <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
+                        <div class="flex items-center justify-between mb-4">
+                            <div>
+                                <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Agent Leaderboard</h3>
+                                <p class="text-[11px] text-slate-400"><?= htmlspecialchars($activeWindow['label']) ?> performance</p>
+                            </div>
+                            <a href="/?tab=agents" class="text-xs font-bold text-[#29B6F6] hover:underline">Manage</a>
+                        </div>
+                        <div class="space-y-3">
+                            <?php foreach ($dashboardAgentLeaderboard as $idx => $ag): ?>
+                                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-[#1A2232] flex items-center justify-between">
+                                    <div class="flex items-center gap-3 min-w-0">
+                                        <div class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-extrabold <?= $idx === 0 ? 'bg-[#F47F16]/20 text-[#F47F16]' : 'bg-[#29B6F6]/20 text-[#0288D1] dark:text-[#29B6F6]' ?>">
+                                            #<?= $idx + 1 ?>
+                                        </div>
+                                        <div class="min-w-0">
+                                            <p class="text-sm font-bold text-[#1A1D21] dark:text-white truncate"><?= htmlspecialchars($ag['name']) ?></p>
+                                            <p class="text-[11px] text-slate-500">
+                                                <?= (int) $ag['connected'] ?> connected • <?= (int) $ag['missed'] ?> missed
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <div class="text-right shrink-0">
+                                        <p class="text-sm font-extrabold text-[#0288D1] dark:text-[#29B6F6]"><?= (int) $ag['total_calls'] ?></p>
+                                        <p class="text-[11px] text-slate-500"><?= htmlspecialchars(PortalEngine::formatDuration((int) $ag['talk_seconds'])) ?></p>
+                                    </div>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 3. Synced Call Stream for Selected Date Range -->
+                <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
+                    <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+                        <div>
+                            <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Synced Call Details — <?= htmlspecialchars($activeWindow['label']) ?></h3>
+                            <p class="text-xs text-slate-500 dark:text-slate-400">
+                                Showing latest <?= min(12, count($dashboardCalls)) ?> of <?= count($dashboardCalls) ?> calls for <?= htmlspecialchars($activeWindow['subtitle']) ?>
+                            </p>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <a href="<?= htmlspecialchars($drillUrl('all')) ?>" class="px-3 py-1.5 rounded-lg bg-sky-500/10 text-[#0288D1] dark:text-[#29B6F6] hover:bg-[#29B6F6] hover:text-white text-xs font-bold transition">View All <?= count($dashboardCalls) ?> Calls &rarr;</a>
+                            <a href="/reports/export-pdf?<?= htmlspecialchars($dashboardExportQuery) ?>" target="_blank" class="px-3 py-1.5 rounded-lg bg-[#F47F16] hover:bg-orange-600 text-white text-xs font-bold transition">Export PDF</a>
+                            <a href="/reports/export-csv?<?= htmlspecialchars($dashboardExportQuery) ?>" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-[#29B6F6] hover:text-white text-xs font-semibold transition">Export CSV</a>
+                        </div>
+                    </div>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left border-collapse text-sm">
+                            <thead>
+                                <tr class="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-400">
+                                    <th class="py-2.5 px-2">Date &amp; Time</th>
+                                    <th class="py-2.5 px-2">Caller</th>
+                                    <th class="py-2.5 px-2">Type</th>
+                                    <th class="py-2.5 px-2">Duration</th>
+                                    <th class="py-2.5 px-2">SIM / Agent</th>
+                                    <th class="py-2.5 px-2">Note / Tag</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                                <?php if (empty($dashboardCalls)): ?>
+                                    <tr><td colspan="6" class="py-8 text-center text-slate-400 text-sm">No calls recorded for <?= htmlspecialchars($activeWindow['label']) ?> (<?= htmlspecialchars($activeWindow['subtitle']) ?>).</td></tr>
+                                <?php else: ?>
+                                    <?php foreach (array_slice($dashboardCalls, 0, 12) as $call):
+                                        $cSec = oasisCallTimestampSec($call);
+                                    ?>
+                                        <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                            <td class="py-2.5 px-2 text-xs whitespace-nowrap">
+                                                <p class="font-semibold text-[#1A1D21] dark:text-white"><?= date('d M Y', $cSec) ?></p>
+                                                <p class="text-[11px] text-slate-400"><?= date('H:i:s', $cSec) ?></p>
+                                            </td>
+                                            <td class="py-2.5 px-2">
+                                                <p class="font-semibold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
+                                                <p class="text-xs text-slate-500"><?= htmlspecialchars($call['client_phone']) ?></p>
+                                            </td>
+                                            <td class="py-2.5 px-2">
+                                                <span class="px-2 py-0.5 rounded-md text-xs font-bold <?= $call['call_type'] === 'INCOMING' ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : ($call['call_type'] === 'OUTGOING' ? 'bg-orange-500/15 text-[#F47F16]' : 'bg-rose-500/15 text-rose-500') ?>">
+                                                    <?= htmlspecialchars($call['call_type']) ?>
+                                                </span>
+                                            </td>
+                                            <td class="py-2.5 px-2 text-xs font-semibold whitespace-nowrap"><?= htmlspecialchars(PortalEngine::formatDuration((int) $call['duration_seconds'])) ?></td>
+                                            <td class="py-2.5 px-2 text-xs text-slate-500"><?= htmlspecialchars($call['sim_slot_label']) ?> • <?= htmlspecialchars($call['agent_name'] ?: 'Agent') ?></td>
+                                            <td class="py-2.5 px-2 text-xs">
+                                                <?php if (!empty($call['disposition_tag'])): ?>
+                                                    <span class="px-2 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] font-semibold"><?= htmlspecialchars($call['disposition_tag']) ?></span>
+                                                <?php endif; ?>
+                                                <?php if (!empty($call['note'])): ?>
+                                                    <span class="text-slate-500 dark:text-slate-400 ml-1"><?= htmlspecialchars($call['note']) ?></span>
+                                                <?php endif; ?>
+                                            </td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- 4. Period Comparison Matrix (Today | Yesterday | Last 7 Days) -->
                 <div>
                     <div class="flex items-center justify-between mb-3">
                         <div>
-                            <h2 class="text-base font-bold text-[#1A1D21] dark:text-white">Period Performance Breakdown</h2>
-                            <p class="text-xs text-slate-500 dark:text-slate-400">Click any call category to inspect matching synced records</p>
+                            <h2 class="text-base font-bold text-[#1A1D21] dark:text-white">Period Comparison Snapshot</h2>
+                            <p class="text-xs text-slate-500 dark:text-slate-400">Quick side-by-side overview across Today, Yesterday, and Last 7 Days</p>
                         </div>
                         <a href="/?tab=reports" class="text-xs font-bold text-[#0288D1] dark:text-[#29B6F6] hover:underline">Open Full Reports &rarr;</a>
                     </div>
@@ -801,7 +1120,7 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                     <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
                         <?php foreach ($periodCards as $card):
                             $m = $card['metrics'];
-                            $rangeKey = $card['title'] === 'Today' ? 'today' : ($card['title'] === 'Yesterday' ? 'yesterday' : 'last_week');
+                            $rangeKey = $card['range'];
                             $barClass = $card['accent'] === 'orange' ? 'from-[#F47F16] to-amber-400' : 'from-[#29B6F6] to-cyan-400';
                         ?>
                             <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 shadow-sm overflow-hidden">
@@ -826,55 +1145,29 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                                             <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($m['call_duration']) ?></div>
                                             <div class="text-slate-500 dark:text-slate-400 font-medium mt-0.5">Call Duration</div>
                                         </div>
-
                                         <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=incoming" class="p-3 rounded-xl bg-emerald-500/5 dark:bg-emerald-500/10 border border-emerald-500/15 hover:border-emerald-500/50 transition">
                                             <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['incoming'] ?></div>
-                                            <div class="text-emerald-600 dark:text-emerald-400 font-semibold mt-0.5">↙ Incoming</div>
+                                            <div class="text-emerald-600 dark:text-emerald-400 font-semibold mt-0.5">&#8601; Incoming</div>
                                         </a>
                                         <div class="p-3 rounded-xl bg-emerald-500/5 dark:bg-emerald-500/10 border border-emerald-500/15">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($m['incoming_duration']) ?></div>
-                                            <div class="text-emerald-600 dark:text-emerald-400 font-semibold mt-0.5">↙ Incoming Duration</div>
+                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars(PortalEngine::formatDuration((int) $m['incoming_duration_seconds'])) ?></div>
+                                            <div class="text-emerald-600 dark:text-emerald-400 font-semibold mt-0.5">&#8601; Incoming Dur.</div>
                                         </div>
-
                                         <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=outgoing" class="p-3 rounded-xl bg-orange-500/5 dark:bg-orange-500/10 border border-orange-500/15 hover:border-[#F47F16] transition">
                                             <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['outgoing'] ?></div>
-                                            <div class="text-[#F47F16] font-semibold mt-0.5">↖ Outgoing</div>
+                                            <div class="text-[#F47F16] font-semibold mt-0.5">&#8598; Outgoing</div>
                                         </a>
                                         <div class="p-3 rounded-xl bg-orange-500/5 dark:bg-orange-500/10 border border-orange-500/15">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($m['outgoing_duration']) ?></div>
-                                            <div class="text-[#F47F16] font-semibold mt-0.5">↖ Outgoing Duration</div>
+                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars(PortalEngine::formatDuration((int) $m['outgoing_duration_seconds'])) ?></div>
+                                            <div class="text-[#F47F16] font-semibold mt-0.5">&#8598; Outgoing Dur.</div>
                                         </div>
-
                                         <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=missed" class="p-3 rounded-xl bg-rose-500/5 dark:bg-rose-500/10 border border-rose-500/15 hover:border-rose-500 transition">
                                             <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['missed'] ?></div>
                                             <div class="text-rose-600 dark:text-rose-400 font-semibold mt-0.5">Missed</div>
                                         </a>
-                                        <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=rejected" class="p-3 rounded-xl bg-rose-500/5 dark:bg-rose-500/10 border border-rose-500/15 hover:border-rose-400 transition">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['rejected'] ?></div>
-                                            <div class="text-rose-500 font-semibold mt-0.5">Rejected</div>
-                                        </a>
-
-                                        <a href="/?tab=missed" class="p-3 rounded-xl bg-rose-500/5 dark:bg-rose-500/10 border border-rose-500/15 hover:border-rose-500 transition">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['never_attended'] ?></div>
-                                            <div class="text-rose-500 font-semibold mt-0.5">Never Attended</div>
-                                        </a>
                                         <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=not_pickup" class="p-3 rounded-xl bg-rose-500/5 dark:bg-rose-500/10 border border-rose-500/15 hover:border-rose-500 transition">
                                             <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['not_pickup_by_client'] ?></div>
-                                            <div class="text-rose-500 font-semibold mt-0.5">Not Pickup by Client</div>
-                                        </a>
-
-                                        <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['unique_clients'] ?></div>
-                                            <div class="text-slate-500 dark:text-slate-400 font-medium mt-0.5">Unique Clients</div>
-                                        </div>
-                                        <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($m['working_hours']) ?></div>
-                                            <div class="text-slate-500 dark:text-slate-400 font-medium mt-0.5">Working Hours</div>
-                                        </div>
-
-                                        <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=connected" class="col-span-2 p-3 rounded-xl bg-sky-500/5 dark:bg-sky-500/10 border border-sky-500/20 hover:border-[#29B6F6] flex items-center justify-between transition">
-                                            <span class="font-semibold text-[#0288D1] dark:text-[#29B6F6]">Connected Calls</span>
-                                            <span class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['connected_calls'] ?></span>
+                                            <div class="text-rose-500 font-semibold mt-0.5">Not Pickup</div>
                                         </a>
                                     </div>
                                 </div>
@@ -883,110 +1176,14 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                     </div>
                 </div>
 
-                <!-- 3. Analytics Charts + Agent Leaderboard -->
-                <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                    <div class="lg:col-span-2 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                        <div class="flex items-center justify-between mb-4">
-                            <div>
-                                <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Hourly Call Activity (24h)</h3>
-                                <p class="text-xs text-slate-500 dark:text-slate-400">Peak calling hour highlighted in Oasis Orange</p>
-                            </div>
-                        </div>
-                        <div class="h-60"><canvas id="dashboardHourlyChart"></canvas></div>
-                    </div>
-
-                    <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 flex flex-col justify-between">
-                        <div>
-                            <h3 class="text-base font-bold text-[#1A1D21] dark:text-white mb-1">Call Outcome Mix</h3>
-                            <p class="text-xs text-slate-500 dark:text-slate-400 mb-4">Incoming vs Outgoing vs Missed/Rejected</p>
-                            <div class="h-48"><canvas id="callMixChart"></canvas></div>
-                        </div>
-                        <div class="grid grid-cols-3 gap-2 pt-4 border-t border-slate-100 dark:border-slate-800 text-center text-xs">
-                            <div><p class="font-bold text-emerald-500"><?= $allMetrics['incoming'] ?></p><p class="text-slate-400">Inbound</p></div>
-                            <div><p class="font-bold text-[#F47F16]"><?= $allMetrics['outgoing'] ?></p><p class="text-slate-400">Outbound</p></div>
-                            <div><p class="font-bold text-rose-500"><?= $allMetrics['missed'] + $allMetrics['rejected'] ?></p><p class="text-slate-400">Missed</p></div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 4. Live Synced Calls Stream + Agent Leaderboard -->
-                <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                    <div class="lg:col-span-2 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                        <div class="flex items-center justify-between mb-4">
-                            <div>
-                                <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Live Synced Call Stream</h3>
-                                <p class="text-xs text-slate-500 dark:text-slate-400">Most recent records synchronized from paired Android phones</p>
-                            </div>
-                            <a href="/reports/export-csv" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-[#29B6F6] hover:text-white text-xs font-semibold transition">Export CSV</a>
-                        </div>
-                        <div class="overflow-x-auto">
-                            <table class="w-full text-left border-collapse text-sm">
-                                <thead>
-                                    <tr class="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-400">
-                                        <th class="py-2.5 px-2">Caller</th>
-                                        <th class="py-2.5 px-2">Type</th>
-                                        <th class="py-2.5 px-2">Duration</th>
-                                        <th class="py-2.5 px-2">SIM / Agent</th>
-                                        <th class="py-2.5 px-2">Note / Tag</th>
-                                    </tr>
-                                </thead>
-                                <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                                    <?php foreach (array_slice($allCalls, 0, 8) as $call): ?>
-                                        <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                                            <td class="py-2.5 px-2">
-                                                <p class="font-semibold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
-                                                <p class="text-xs text-slate-500"><?= htmlspecialchars($call['client_phone']) ?></p>
-                                            </td>
-                                            <td class="py-2.5 px-2">
-                                                <span class="px-2 py-0.5 rounded-md text-xs font-bold <?= $call['call_type'] === 'INCOMING' ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : ($call['call_type'] === 'OUTGOING' ? 'bg-orange-500/15 text-[#F47F16]' : 'bg-rose-500/15 text-rose-500') ?>">
-                                                    <?= htmlspecialchars($call['call_type']) ?>
-                                                </span>
-                                            </td>
-                                            <td class="py-2.5 px-2 text-xs font-semibold"><?= htmlspecialchars(PortalEngine::formatDuration((int) $call['duration_seconds'])) ?></td>
-                                            <td class="py-2.5 px-2 text-xs text-slate-500"><?= htmlspecialchars($call['sim_slot_label']) ?> • <?= htmlspecialchars($call['agent_name'] ?: 'Agent') ?></td>
-                                            <td class="py-2.5 px-2 text-xs">
-                                                <?php if (!empty($call['disposition_tag'])): ?>
-                                                    <span class="px-2 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] font-semibold"><?= htmlspecialchars($call['disposition_tag']) ?></span>
-                                                <?php endif; ?>
-                                                <?php if (!empty($call['note'])): ?>
-                                                    <span class="text-slate-500 dark:text-slate-400 ml-1"><?= htmlspecialchars($call['note']) ?></span>
-                                                <?php endif; ?>
-                                            </td>
-                                        </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-
-                    <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                        <div class="flex items-center justify-between mb-4">
-                            <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Agent Leaderboard</h3>
-                            <a href="/?tab=agents" class="text-xs font-bold text-[#29B6F6] hover:underline">Manage</a>
-                        </div>
-                        <div class="space-y-3">
-                            <?php foreach ($agents as $idx => $ag): ?>
-                                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-[#1A2232] flex items-center justify-between">
-                                    <div class="flex items-center gap-3 min-w-0">
-                                        <div class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-extrabold <?= $idx === 0 ? 'bg-[#F47F16]/20 text-[#F47F16]' : 'bg-[#29B6F6]/20 text-[#0288D1] dark:text-[#29B6F6]' ?>">
-                                            #<?= $idx + 1 ?>
-                                        </div>
-                                        <div class="min-w-0">
-                                            <p class="text-sm font-bold text-[#1A1D21] dark:text-white truncate"><?= htmlspecialchars($ag['name']) ?></p>
-                                            <p class="text-[11px] text-slate-500">Code <span class="font-mono font-bold text-[#F47F16]"><?= htmlspecialchars($ag['pairing_code']) ?></span> • <?= !empty($ag['device_uuid']) ? 'Paired' : 'Unpaired' ?></p>
-                                        </div>
-                                    </div>
-                                    <div class="text-right shrink-0">
-                                        <p class="text-sm font-extrabold text-[#0288D1] dark:text-[#29B6F6]"><?= (int) $ag['total_calls_count'] ?></p>
-                                        <p class="text-[11px] text-slate-500"><?= htmlspecialchars(PortalEngine::formatDuration((int) $ag['total_talk_seconds'])) ?></p>
-                                    </div>
-                                </div>
-                            <?php endforeach; ?>
-                        </div>
-                    </div>
-                </div>
-
                 <script>
+                    function toggleDashCustomDate() {
+                        const f = document.getElementById('dashCustomDateForm');
+                        if (f) {
+                            f.classList.remove('hidden');
+                            f.classList.add('flex');
+                        }
+                    }
                     const hourlyCtx = document.getElementById('dashboardHourlyChart');
                     if (hourlyCtx) {
                         const labels = Array.from({length: 24}, (_, h) => `${String(h).padStart(2, '0')}h`);
@@ -1021,7 +1218,7 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                             data: {
                                 labels: ['Incoming', 'Outgoing', 'Missed / Rejected'],
                                 datasets: [{
-                                    data: [<?= $allMetrics['incoming'] ?>, <?= $allMetrics['outgoing'] ?>, <?= $allMetrics['missed'] + $allMetrics['rejected'] ?>],
+                                    data: [<?= (int) $dashboardMetrics['incoming'] ?>, <?= (int) $dashboardMetrics['outgoing'] ?>, <?= (int) ($dashboardMetrics['missed'] + $dashboardMetrics['rejected']) ?>],
                                     backgroundColor: ['#10B981', '#F47F16', '#EF4444'],
                                     borderWidth: 0
                                 }]
@@ -1032,50 +1229,135 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                 </script>
 
             <?php elseif ($activeTab === 'reports'): ?>
-                <!-- Full Searchable, Filterable Reports Tab -->
+                <!-- Full Searchable, Custom-Date Filterable Reports Tab with Summary & PDF Export -->
                 <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 space-y-5">
-                    <form method="GET" action="/" class="flex flex-wrap items-center gap-3">
+                    <form method="GET" action="/" id="reportsFilterForm" class="space-y-3">
                         <input type="hidden" name="tab" value="reports">
                         <input type="hidden" name="filter" value="<?= htmlspecialchars($reportFilter) ?>">
-                        <input type="text" name="q" value="<?= htmlspecialchars($searchQuery) ?>" placeholder="Search caller, phone, agent, disposition, or note..."
-                               class="flex-1 min-w-[220px] rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-4 py-2 text-sm">
-                        <select name="range" class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-sm font-semibold">
-                            <option value="all" <?= $dateScope === 'all' ? 'selected' : '' ?>>All Time</option>
-                            <option value="today" <?= $dateScope === 'today' ? 'selected' : '' ?>>Today</option>
-                            <option value="yesterday" <?= $dateScope === 'yesterday' ? 'selected' : '' ?>>Yesterday</option>
-                            <option value="last_week" <?= $dateScope === 'last_week' ? 'selected' : '' ?>>Last Week</option>
-                        </select>
-                        <button type="submit" class="px-4 py-2 rounded-xl bg-[#29B6F6] hover:bg-[#0288D1] text-white text-sm font-bold">Apply</button>
-                        <a href="/reports/export-csv" class="px-4 py-2 rounded-xl bg-[#F47F16] hover:bg-orange-600 text-white text-sm font-bold">Export CSV</a>
+
+                        <div class="flex flex-wrap items-center gap-3">
+                            <input type="text" name="q" value="<?= htmlspecialchars($searchQuery) ?>" placeholder="Search caller, phone, agent, disposition, or note..."
+                                   class="flex-1 min-w-[220px] rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-4 py-2 text-sm">
+
+                            <select name="range" id="reportRangeSelect" onchange="handleReportRangeChange(this.value)"
+                                    class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-sm font-semibold">
+                                <option value="all" <?= $dateScope === 'all' ? 'selected' : '' ?>>All Time</option>
+                                <option value="today" <?= $dateScope === 'today' ? 'selected' : '' ?>>Today</option>
+                                <option value="yesterday" <?= $dateScope === 'yesterday' ? 'selected' : '' ?>>Yesterday</option>
+                                <option value="last_7_days" <?= in_array($dateScope, ['last_7_days', 'last_week'], true) ? 'selected' : '' ?>>Last 7 Days</option>
+                                <option value="this_month" <?= $dateScope === 'this_month' ? 'selected' : '' ?>>This Month</option>
+                                <option value="last_30_days" <?= $dateScope === 'last_30_days' ? 'selected' : '' ?>>Last 30 Days</option>
+                                <option value="custom" <?= $dateScope === 'custom' ? 'selected' : '' ?>>Custom Date Range</option>
+                            </select>
+
+                            <?php if (count($agents) > 1): ?>
+                            <select name="agent_id" class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-sm font-semibold">
+                                <option value="">All Agents</option>
+                                <?php foreach ($agents as $ag): ?>
+                                    <option value="<?= (int) $ag['id'] ?>" <?= $agentFilterId === (int) $ag['id'] ? 'selected' : '' ?>><?= htmlspecialchars($ag['name']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                            <?php endif; ?>
+
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-[#29B6F6] hover:bg-[#0288D1] text-white text-sm font-bold shadow-sm transition">Apply</button>
+                            <a href="/reports/export-pdf?<?= htmlspecialchars($reportExportQuery) ?>" target="_blank"
+                               class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1A1D21] dark:bg-[#29B6F6] hover:bg-slate-800 dark:hover:bg-[#0288D1] text-white text-sm font-bold shadow-sm transition">
+                                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                                Export PDF
+                            </a>
+                            <a href="/reports/export-csv?<?= htmlspecialchars($reportExportQuery) ?>"
+                               class="px-4 py-2 rounded-xl bg-[#F47F16] hover:bg-orange-600 text-white text-sm font-bold shadow-sm transition">Export CSV</a>
+                        </div>
+
+                        <!-- Custom Date Range Pickers -->
+                        <div id="reportCustomDateRow" class="<?= $dateScope === 'custom' ? 'flex' : 'hidden' ?> flex-wrap items-center gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-[#1A2232] border border-slate-200 dark:border-slate-700/70">
+                            <span class="text-xs font-extrabold uppercase tracking-wider text-[#F47F16]">Custom Range:</span>
+                            <div class="flex items-center gap-2">
+                                <label class="text-xs font-semibold text-slate-500">From</label>
+                                <input type="date" name="date_from" value="<?= htmlspecialchars($dateFromValue) ?>"
+                                       onchange="document.getElementById('reportRangeSelect').value='custom'"
+                                       class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-semibold">
+                            </div>
+                            <div class="flex items-center gap-2">
+                                <label class="text-xs font-semibold text-slate-500">To</label>
+                                <input type="date" name="date_to" value="<?= htmlspecialchars($dateToValue) ?>"
+                                       onchange="document.getElementById('reportRangeSelect').value='custom'"
+                                       class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-semibold">
+                            </div>
+                            <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-[#F47F16] hover:bg-orange-600 text-white text-xs font-bold transition">Apply Custom Dates</button>
+                        </div>
                     </form>
 
-                    <div class="flex flex-wrap gap-2 text-xs">
-                        <?php
-                        $reportPills = [
-                            'all' => 'All Calls',
-                            'incoming' => 'Incoming',
-                            'outgoing' => 'Outgoing',
-                            'missed' => 'Missed',
-                            'rejected' => 'Rejected',
-                            'never_attended' => 'Never Attended',
-                            'not_pickup' => 'Not Pickup by Client',
-                            'connected' => 'Connected',
-                        ];
-                        foreach ($reportPills as $k => $lbl):
-                        ?>
-                            <a href="/?tab=reports&range=<?= urlencode($dateScope) ?>&filter=<?= $k ?>&q=<?= urlencode($searchQuery) ?>"
-                               class="px-3 py-1.5 rounded-lg font-bold transition <?= $reportFilter === $k
-                                   ? 'bg-[#29B6F6] text-white'
-                                   : 'bg-slate-100 dark:bg-[#1A2232] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700' ?>">
-                                <?= $lbl ?>
-                            </a>
-                        <?php endforeach; ?>
+                    <!-- Live Filtered Report Summary Strip -->
+                    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                        <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232] border border-slate-200/70 dark:border-slate-700/60">
+                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['total_calls'] ?></div>
+                            <div class="text-[11px] font-semibold text-slate-500">Total • <?= htmlspecialchars((string) $reportMetrics['call_duration']) ?></div>
+                        </div>
+                        <div class="p-3 rounded-xl bg-emerald-50/75 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20">
+                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['incoming'] ?></div>
+                            <div class="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">&#8601; Incoming • <?= htmlspecialchars($reportIncomingDur) ?></div>
+                        </div>
+                        <div class="p-3 rounded-xl bg-orange-50/75 dark:bg-orange-500/10 border border-orange-200/80 dark:border-orange-500/20">
+                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['outgoing'] ?></div>
+                            <div class="text-[11px] font-bold text-amber-700 dark:text-[#F47F16]">&#8598; Outgoing • <?= htmlspecialchars($reportOutgoingDur) ?></div>
+                        </div>
+                        <div class="p-3 rounded-xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20">
+                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['missed'] ?> / <?= (int) $reportMetrics['rejected'] ?></div>
+                            <div class="text-[11px] font-bold text-rose-700 dark:text-rose-400">Missed / Rejected</div>
+                        </div>
+                        <div class="p-3 rounded-xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20">
+                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['never_attended'] ?> / <?= (int) $reportMetrics['not_pickup_by_client'] ?></div>
+                            <div class="text-[11px] font-bold text-rose-700 dark:text-rose-400">Never Att. / Not Pickup</div>
+                        </div>
                     </div>
 
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex flex-wrap gap-2 text-xs">
+                            <?php
+                            $reportPills = [
+                                'all' => 'All Calls',
+                                'incoming' => 'Incoming',
+                                'outgoing' => 'Outgoing',
+                                'missed' => 'Missed',
+                                'rejected' => 'Rejected',
+                                'never_attended' => 'Never Attended',
+                                'not_pickup' => 'Not Pickup by Client',
+                                'connected' => 'Connected',
+                            ];
+                            foreach ($reportPills as $k => $lbl):
+                                $pillQuery = oasisBuildQuery([
+                                    'tab' => 'reports',
+                                    'range' => $dateScope,
+                                    'date_from' => $dateScope === 'custom' ? $activeWindow['date_from'] : '',
+                                    'date_to' => $dateScope === 'custom' ? $activeWindow['date_to'] : '',
+                                    'filter' => $k,
+                                    'agent_id' => $agentFilterId,
+                                    'q' => $searchQuery,
+                                ]);
+                            ?>
+                                <a href="/?<?= htmlspecialchars($pillQuery) ?>"
+                                   class="px-3 py-1.5 rounded-lg font-bold transition <?= $reportFilter === $k
+                                       ? 'bg-[#29B6F6] text-white'
+                                       : 'bg-slate-100 dark:bg-[#1A2232] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700' ?>">
+                                    <?= $lbl ?>
+                                </a>
+                            <?php endforeach; ?>
+                        </div>
+
+                        <div class="text-xs text-slate-500 dark:text-slate-400">
+                            Period: <strong class="text-[#1A1D21] dark:text-white"><?= htmlspecialchars($activeWindow['label']) ?></strong> (<?= htmlspecialchars($activeWindow['subtitle']) ?>)
+                        </div>
+                    </div>
+
+                    <?php
+                    $displayRows = $showAllReportRows ? $filteredReportRows : array_slice($filteredReportRows, 0, 250);
+                    ?>
                     <div class="overflow-x-auto">
                         <table class="w-full text-left border-collapse text-sm">
                             <thead>
                                 <tr class="border-b border-slate-200 dark:border-slate-800 text-xs uppercase text-slate-400">
+                                    <th class="py-3 px-3">Date &amp; Time</th>
                                     <th class="py-3 px-3">Client / Phone</th>
                                     <th class="py-3 px-3">Type</th>
                                     <th class="py-3 px-3">Duration</th>
@@ -1086,11 +1368,17 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                                <?php if (empty($filteredReportRows)): ?>
-                                    <tr><td colspan="7" class="py-10 text-center text-slate-400">No calls match your selected filters.</td></tr>
+                                <?php if (empty($displayRows)): ?>
+                                    <tr><td colspan="8" class="py-10 text-center text-slate-400">No calls match your selected date range and filters.</td></tr>
                                 <?php else: ?>
-                                    <?php foreach (array_slice($filteredReportRows, 0, 150) as $call): ?>
+                                    <?php foreach ($displayRows as $call):
+                                        $cSec = oasisCallTimestampSec($call);
+                                    ?>
                                         <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                            <td class="py-3 px-3 text-xs whitespace-nowrap">
+                                                <p class="font-semibold text-[#1A1D21] dark:text-white"><?= date('d M Y', $cSec) ?></p>
+                                                <p class="text-[11px] text-slate-400"><?= date('H:i:s', $cSec) ?></p>
+                                            </td>
                                             <td class="py-3 px-3">
                                                 <p class="font-semibold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
                                                 <p class="text-xs text-slate-500"><?= htmlspecialchars($call['client_phone']) ?></p>
@@ -1100,7 +1388,7 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                                                     <?= htmlspecialchars($call['call_type']) ?>
                                                 </span>
                                             </td>
-                                            <td class="py-3 px-3 font-medium"><?= htmlspecialchars(PortalEngine::formatDuration((int) $call['duration_seconds'])) ?></td>
+                                            <td class="py-3 px-3 font-medium whitespace-nowrap"><?= htmlspecialchars(PortalEngine::formatDuration((int) $call['duration_seconds'])) ?></td>
                                             <td class="py-3 px-3 text-xs text-slate-500"><?= htmlspecialchars($call['sim_slot_label']) ?> • <?= htmlspecialchars($call['agent_name'] ?: 'Agent') ?></td>
                                             <td class="py-3 px-3 text-xs">
                                                 <?php if (!empty($call['disposition_tag'])): ?>
@@ -1110,7 +1398,7 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                                                     <p class="text-slate-500 dark:text-slate-400 mt-0.5"><?= htmlspecialchars($call['note']) ?></p>
                                                 <?php endif; ?>
                                             </td>
-                                            <td class="py-3 px-3 text-xs font-bold">
+                                            <td class="py-3 px-3 text-xs font-bold whitespace-nowrap">
                                                 <?= (int) $call['is_resolved'] === 1 ? '<span class="text-emerald-500">Resolved</span>' : '<span class="text-rose-500">Never Attended</span>' ?>
                                             </td>
                                             <td class="py-3 px-3 text-xs">
@@ -1130,7 +1418,42 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                             </tbody>
                         </table>
                     </div>
+
+                    <?php if (count($filteredReportRows) > 0): ?>
+                    <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500">
+                        <span>Showing <strong><?= count($displayRows) ?></strong> of <strong><?= count($filteredReportRows) ?></strong> matching calls</span>
+                        <?php if (!$showAllReportRows && count($filteredReportRows) > 250):
+                            $showAllUrl = '/?' . oasisBuildQuery([
+                                'tab' => 'reports',
+                                'range' => $dateScope,
+                                'date_from' => $dateScope === 'custom' ? $activeWindow['date_from'] : '',
+                                'date_to' => $dateScope === 'custom' ? $activeWindow['date_to'] : '',
+                                'filter' => $reportFilter,
+                                'agent_id' => $agentFilterId,
+                                'q' => $searchQuery,
+                                'limit' => 'all',
+                            ]);
+                        ?>
+                            <a href="<?= htmlspecialchars($showAllUrl) ?>" class="font-bold text-[#0288D1] dark:text-[#29B6F6] hover:underline">Show all <?= count($filteredReportRows) ?> rows &rarr;</a>
+                        <?php endif; ?>
+                    </div>
+                    <?php endif; ?>
                 </div>
+
+                <script>
+                    function handleReportRangeChange(val) {
+                        const row = document.getElementById('reportCustomDateRow');
+                        if (!row) return;
+                        if (val === 'custom') {
+                            row.classList.remove('hidden');
+                            row.classList.add('flex');
+                        } else {
+                            row.classList.add('hidden');
+                            row.classList.remove('flex');
+                            document.getElementById('reportsFilterForm').submit();
+                        }
+                    }
+                </script>
 
             <?php elseif ($activeTab === 'missed'): ?>
                 <!-- Never Attended Recovery Queue -->
