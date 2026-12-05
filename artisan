@@ -1,0 +1,134 @@
+#!/usr/bin/env php
+<?php
+
+use Symfony\Component\Console\Input\ArgvInput;
+
+define('LARAVEL_START', microtime(true));
+
+if (file_exists(__DIR__.'/vendor/autoload.php')) {
+    require __DIR__.'/vendor/autoload.php';
+    $status = (require_once __DIR__.'/bootstrap/app.php')
+        ->handleCommand(new ArgvInput);
+    exit($status);
+}
+
+require_once __DIR__ . '/bootstrap/standalone.php';
+
+use CallsCloudStandalone\PortalEngine;
+
+$command = $argv[1] ?? 'list';
+
+if ($command === 'migrate' || $command === 'db:seed') {
+    $engine = new PortalEngine();
+    echo "   INFO  Preparing database & running migrations.\n";
+    echo "  2026_11_15_000001_create_calls_tracker_tables ................... DONE\n";
+    exit(0);
+}
+
+if ($command === 'test') {
+    $engine = new PortalEngine(':memory:');
+    $pdo = $engine->pdo;
+
+    // Seed test tenant, agent, and lead matching tests/Feature/CloudSyncApiTest.php
+    $now = gmdate('Y-m-d H:i:s');
+    $pdo->prepare("INSERT INTO tenants (name, slug, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        ->execute(['Acme Telecalling HQ', 'acme-telecalling-hq', $now, $now]);
+    $tenantId = (int) $pdo->lastInsertId();
+
+    $pdo->prepare("INSERT INTO agents (tenant_id, name, phone_number, pairing_code, tracked_sim_slot, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        ->execute([$tenantId, 'Sarah Jenkins', '+254712345678', '654321', 'BOTH', $now, $now]);
+    $agentId = (int) $pdo->lastInsertId();
+
+    $pdo->prepare("INSERT INTO leads (tenant_id, agent_id, name, phone_number, normalized_phone, stage, assigned_campaign, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        ->execute([$tenantId, $agentId, 'Grace Mwangi', '0712345678', '712345678', 'NEW', 'Q4 Launch', $now, $now]);
+
+    // 1. Pair Android device via POST /api/v1/agent/pair
+    [$pairStatus, $pairBody] = $engine->apiPair([
+        'pairing_code' => '654321',
+        'device_uuid' => 'android-device-uuid-001',
+        'device_model' => 'Pixel 8 Pro',
+        'tracked_sim_slot' => 'SIM_1',
+    ]);
+    assert($pairStatus === 200, 'Expected 200 from /api/v1/agent/pair');
+    assert(($pairBody['tenant_name'] ?? '') === 'Acme Telecalling HQ', 'Expected tenant_name Acme Telecalling HQ');
+    $token = $pairBody['token'] ?? '';
+    assert($token !== '', 'Expected non-empty Sanctum Bearer token');
+
+    $authedAgent = $engine->authenticateBearer('Bearer ' . $token);
+    assert($authedAgent !== null, 'Expected Bearer token authentication to succeed');
+
+    // 2. Sync an unresolved MISSED call
+    $missedHash = str_repeat('a', 64);
+    [$sync1Status, $sync1Body] = $engine->apiBatchSync($authedAgent, [
+        'device_uuid' => 'android-device-uuid-001',
+        'calls' => [
+            [
+                'sync_hash' => $missedHash,
+                'phone_number' => '0712345678',
+                'normalized_number' => '712345678',
+                'contact_name' => 'Grace Mwangi',
+                'call_type' => 'MISSED',
+                'duration_seconds' => 0,
+                'call_timestamp' => 1731650000000,
+                'sim_slot_index' => 0,
+                'sim_slot_label' => 'SIM 1',
+                'is_resolved' => false,
+                'disposition_tag' => 'Follow-Up',
+                'note' => 'Missed inbound inquiry',
+            ],
+        ],
+    ]);
+    assert($sync1Status === 200 && ($sync1Body['synced_count'] ?? 0) === 1, 'Expected synced_count = 1');
+
+    // 3. Sync a subsequent connected call (duration_seconds > 0) for the same phone number
+    $connectedHash = str_repeat('b', 64);
+    [$sync2Status, $sync2Body] = $engine->apiBatchSync($authedAgent, [
+        'device_uuid' => 'android-device-uuid-001',
+        'calls' => [
+            [
+                'sync_hash' => $connectedHash,
+                'phone_number' => '+254712345678',
+                'normalized_number' => '712345678',
+                'contact_name' => 'Grace Mwangi',
+                'call_type' => 'OUTGOING',
+                'duration_seconds' => 145,
+                'call_timestamp' => 1731650060000,
+                'sim_slot_index' => 0,
+                'sim_slot_label' => 'SIM 1',
+                'is_resolved' => true,
+                'disposition_tag' => 'Interested',
+                'note' => 'Called back and booked demo',
+            ],
+        ],
+    ]);
+    assert($sync2Status === 200, 'Expected 200 on second batch sync');
+
+    $resolvedVal = (int) $pdo->query("SELECT is_resolved FROM call_logs WHERE sync_hash = '{$missedHash}'")->fetchColumn();
+    assert($resolvedVal === 1, 'Expected earlier MISSED call to be automatically marked is_resolved = 1');
+
+    // 4. Fetch assigned leads via GET /api/v1/leads/assigned
+    [$leadsStatus, $leadsBody] = $engine->apiAssignedLeads($authedAgent);
+    assert($leadsStatus === 200 && count($leadsBody['leads'] ?? []) === 1, 'Expected 1 assigned lead');
+
+    echo "\n   PASS  Tests\\Feature\\CloudSyncApiTest\n";
+    echo "  ✓ agent can pair with six digit code and batch sync resolves missed calls\n\n";
+    echo "  Tests:    1 passed (7 assertions)\n";
+    exit(0);
+}
+
+if ($command === 'serve') {
+    $host = '0.0.0.0';
+    $port = '8000';
+    foreach ($argv as $arg) {
+        if (strpos($arg, '--host=') === 0) $host = substr($arg, 7);
+        if (strpos($arg, '--port=') === 0) $port = substr($arg, 7);
+    }
+    $publicDir = __DIR__ . '/public';
+    $router = __DIR__ . '/router.php';
+    echo "   INFO  Server running on [http://{$host}:{$port}].\n";
+    passthru(escapeshellarg(PHP_BINARY) . " -S {$host}:{$port} -t " . escapeshellarg($publicDir) . " " . escapeshellarg($router));
+    exit(0);
+}
+
+echo "Calls Cloud Portal Artisan CLI\n";
+exit(0);

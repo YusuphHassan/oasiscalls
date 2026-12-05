@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: oasis-calls-portal
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_DEBUG
+        value: "false"
