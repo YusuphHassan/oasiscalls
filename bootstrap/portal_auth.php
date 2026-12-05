@@ -1,0 +1,375 @@
+<?php
+
+declare(strict_types=1);
+
+use CallsCloudStandalone\PortalEngine;
+
+function oasisStartSecureSession(): void
+{
+    if (session_status() === PHP_SESSION_NONE) {
+        session_set_cookie_params([
+            'lifetime' => 86400 * 7,
+            'path' => '/',
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+        session_start();
+    }
+    if (empty($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(24));
+    }
+}
+
+function oasisCsrfToken(): string
+{
+    return (string) ($_SESSION['csrf_token'] ?? '');
+}
+
+function oasisVerifyCsrf(): bool
+{
+    $sent = (string) ($_POST['_csrf'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
+    $expected = (string) ($_SESSION['csrf_token'] ?? '');
+    return $expected !== '' && hash_equals($expected, $sent);
+}
+
+function oasisCurrentUser(PDO $pdo): ?array
+{
+    $userId = $_SESSION['portal_user_id'] ?? null;
+    if (!$userId) {
+        return null;
+    }
+    $stmt = $pdo->prepare("
+        SELECT u.*, t.name AS tenant_name
+        FROM portal_users u
+        JOIN tenants t ON t.id = u.tenant_id
+        WHERE u.id = ? AND u.is_active = 1
+        LIMIT 1
+    ");
+    $stmt->execute([(int) $userId]);
+    $user = $stmt->fetch();
+    if (!$user) {
+        unset($_SESSION['portal_user_id'], $_SESSION['portal_tenant_id']);
+        return null;
+    }
+    return $user;
+}
+
+function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri): void
+{
+    $pdo = $engine->pdo;
+    $now = gmdate('Y-m-d H:i:s');
+
+    // POST /logout
+    if ($uri === '/logout') {
+        $_SESSION = [];
+        if (ini_get('session.use_cookies')) {
+            $p = session_get_cookie_params();
+            setcookie(session_name(), '', time() - 42000, $p['path'], $p['domain'] ?? '', (bool) $p['secure'], (bool) $p['httponly']);
+        }
+        session_destroy();
+        oasisStartSecureSession();
+        $_SESSION['auth_notice'] = 'You have been securely signed out.';
+        header('Location: /login');
+        exit;
+    }
+
+    // POST /login
+    if ($method === 'POST' && $uri === '/login') {
+        if (!oasisVerifyCsrf()) {
+            $_SESSION['auth_error'] = 'Session expired. Please try signing in again.';
+            header('Location: /login');
+            exit;
+        }
+        $email = strtolower(trim((string) ($_POST['email'] ?? '')));
+        $password = (string) ($_POST['password'] ?? '');
+
+        $stmt = $pdo->prepare("SELECT * FROM portal_users WHERE LOWER(email) = ? LIMIT 1");
+        $stmt->execute([$email]);
+        $user = $stmt->fetch();
+
+        if (!$user || !password_verify($password, (string) $user['password_hash'])) {
+            $_SESSION['auth_error'] = 'Invalid email address or password.';
+            $_SESSION['auth_old_email'] = $email;
+            header('Location: /login');
+            exit;
+        }
+        if ((int) $user['is_active'] !== 1) {
+            $_SESSION['auth_error'] = 'This account has been deactivated by your workspace admin.';
+            header('Location: /login');
+            exit;
+        }
+
+        session_regenerate_id(true);
+        $_SESSION['portal_user_id'] = (int) $user['id'];
+        $_SESSION['portal_tenant_id'] = (int) $user['tenant_id'];
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(24));
+
+        $pdo->prepare("UPDATE portal_users SET last_login_at = ?, updated_at = ? WHERE id = ?")
+            ->execute([$now, $now, $user['id']]);
+
+        header('Location: /?tab=summary');
+        exit;
+    }
+
+    // POST /register
+    if ($method === 'POST' && $uri === '/register') {
+        if (!oasisVerifyCsrf()) {
+            $_SESSION['auth_error'] = 'Session expired. Please submit the form again.';
+            header('Location: /register');
+            exit;
+        }
+
+        $name = trim((string) ($_POST['name'] ?? ''));
+        $company = trim((string) ($_POST['company_name'] ?? ''));
+        $email = strtolower(trim((string) ($_POST['email'] ?? '')));
+        $password = (string) ($_POST['password'] ?? '');
+        $confirm = (string) ($_POST['password_confirmation'] ?? '');
+        $currency = in_array(strtoupper((string) ($_POST['currency'] ?? 'TZS')), ['TZS', 'KES', 'USD'], true)
+            ? strtoupper((string) $_POST['currency'])
+            : 'TZS';
+
+        if ($name === '' || $company === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $_SESSION['auth_error'] = 'Please enter your full name, company name, and a valid work email.';
+            header('Location: /register');
+            exit;
+        }
+        if (strlen($password) < 8) {
+            $_SESSION['auth_error'] = 'Password must be at least 8 characters long.';
+            header('Location: /register');
+            exit;
+        }
+        if ($password !== $confirm) {
+            $_SESSION['auth_error'] = 'Passwords do not match.';
+            header('Location: /register');
+            exit;
+        }
+
+        $existsStmt = $pdo->prepare("SELECT 1 FROM portal_users WHERE LOWER(email) = ? LIMIT 1");
+        $existsStmt->execute([$email]);
+        if ($existsStmt->fetchColumn()) {
+            $_SESSION['auth_error'] = 'An account with this email already exists. Please sign in instead.';
+            header('Location: /login');
+            exit;
+        }
+
+        $baseSlug = preg_replace('/[^a-z0-9]+/', '-', strtolower($company)) ?: 'workspace';
+        $slug = trim($baseSlug, '-') . '-' . random_int(1000, 9999);
+
+        $pdo->prepare("
+            INSERT INTO tenants (name, slug, plan_code, billing_cycle, currency, created_at, updated_at)
+            VALUES (?, ?, 'starter', 'monthly', ?, ?, ?)
+        ")->execute([$company, $slug, $currency, $now, $now]);
+        $newTenantId = (int) $pdo->lastInsertId();
+
+        $pdo->prepare("
+            INSERT INTO portal_users (tenant_id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'owner', 1, ?, ?, ?)
+        ")->execute([$newTenantId, $name, $email, password_hash($password, PASSWORD_DEFAULT), $now, $now, $now]);
+        $newUserId = (int) $pdo->lastInsertId();
+
+        // Provision first agent + unique 6-digit pairing code
+        do {
+            $code = str_pad((string) random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
+            $chk = $pdo->prepare("SELECT 1 FROM agents WHERE pairing_code = ?");
+            $chk->execute([$code]);
+        } while ($chk->fetchColumn());
+
+        $pdo->prepare("
+            INSERT INTO agents (tenant_id, name, pairing_code, tracked_sim_slot, created_at, updated_at)
+            VALUES (?, ?, ?, 'BOTH', ?, ?)
+        ")->execute([$newTenantId, $name . ' (Primary)', $code, $now, $now]);
+
+        // Provision initial Operational System API Key
+        $apiKey = 'oas_live_' . bin2hex(random_bytes(16));
+        $pdo->prepare("
+            INSERT INTO integration_api_keys (tenant_id, label, key_prefix, key_hash, plain_preview, scopes, is_active, created_at)
+            VALUES (?, 'Main Operational System Key', ?, ?, ?, 'calls:read,reports:read,leads:read,leads:write,agents:read', 1, ?)
+        ")->execute([$newTenantId, substr($apiKey, 0, 14), hash('sha256', $apiKey), $apiKey, $now]);
+
+        session_regenerate_id(true);
+        $_SESSION['portal_user_id'] = $newUserId;
+        $_SESSION['portal_tenant_id'] = $newTenantId;
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(24));
+        $_SESSION['flash_status'] = "Welcome to Oasis Calls, {$name}! Your 6-digit Android Pairing Code is {$code}.";
+
+        header('Location: /?tab=summary');
+        exit;
+    }
+
+    // GET /login or GET /register
+    $isRegister = ($uri === '/register');
+    $authError = $_SESSION['auth_error'] ?? null;
+    $authNotice = $_SESSION['auth_notice'] ?? null;
+    $oldEmail = $_SESSION['auth_old_email'] ?? '';
+    unset($_SESSION['auth_error'], $_SESSION['auth_notice'], $_SESSION['auth_old_email']);
+    $csrf = oasisCsrfToken();
+    ?>
+<!DOCTYPE html>
+<html lang="en" class="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><?= $isRegister ? 'Create Account' : 'Sign In' ?> — Oasis Technologies Call Intelligence</title>
+    <script>
+        (function() {
+            const saved = localStorage.getItem('oasis_theme');
+            const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            if (saved === 'dark' || (!saved && prefersDark)) {
+                document.documentElement.classList.add('dark');
+                document.documentElement.classList.remove('light');
+            }
+        })();
+    </script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>tailwind.config = { darkMode: 'class' }</script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <style>body { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif; }</style>
+</head>
+<body class="min-h-screen bg-[#F4F7FB] dark:bg-[#0B0F17] text-[#1A1D21] dark:text-slate-100 flex items-center justify-center p-4">
+    <div class="w-full max-w-4xl grid grid-cols-1 md:grid-cols-5 rounded-3xl overflow-hidden shadow-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111827]">
+
+        <!-- Brand Left Panel -->
+        <div class="md:col-span-2 bg-gradient-to-br from-[#1A1D21] via-[#172536] to-[#083344] p-8 text-white flex flex-col justify-between">
+            <div>
+                <div class="w-16 h-16 rounded-2xl bg-white p-2 shadow-lg mb-5">
+                    <img src="/oasis-logo.png" alt="Oasis Technologies" class="w-full h-full object-contain">
+                </div>
+                <h1 class="text-2xl font-extrabold tracking-tight">
+                    <span class="text-[#29B6F6]">OASIS</span> CALLS
+                </h1>
+                <p class="text-xs text-slate-300 mt-1">Oasis Technologies Call Analytics, Auto-Dialer &amp; ERP Sync Platform</p>
+
+                <ul class="mt-8 space-y-3 text-xs text-slate-200">
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#29B6F6]/20 text-[#29B6F6] flex items-center justify-center font-bold">✓</span>Real-time Dual-SIM Android call sync</li>
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#F47F16]/20 text-[#F47F16] flex items-center justify-center font-bold">✓</span>All 13 Call Analytics &amp; Never Attended reports</li>
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-bold">✓</span>Operational System REST API &amp; Webhooks</li>
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#29B6F6]/20 text-[#29B6F6] flex items-center justify-center font-bold">✓</span>Flexible TZS, KES &amp; USD plans</li>
+                </ul>
+            </div>
+
+            <div class="pt-6 border-t border-white/10 text-[11px] text-slate-400">
+                Protected by encrypted password hashing, CSRF tokens &amp; multi-tenant isolation.
+            </div>
+        </div>
+
+        <!-- Auth Form Right Panel -->
+        <div class="md:col-span-3 p-8 sm:p-10 flex flex-col justify-center">
+            <div class="flex items-center justify-between mb-6">
+                <div>
+                    <h2 class="text-2xl font-extrabold text-[#1A1D21] dark:text-white"><?= $isRegister ? 'Create your workspace' : 'Sign in to Portal' ?></h2>
+                    <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                        <?= $isRegister ? 'Start tracking calls & syncing with your operational system in TZS.' : 'Enter your credentials to access your Oasis Calls workspace.' ?>
+                    </p>
+                </div>
+                <button type="button" onclick="toggleAuthTheme()" class="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold">
+                    <span class="dark:hidden">🌙</span><span class="hidden dark:inline">☀️</span>
+                </button>
+            </div>
+
+            <?php if ($authError): ?>
+                <div class="mb-4 rounded-xl bg-rose-500/10 border border-rose-500/30 px-4 py-3 text-xs font-semibold text-rose-600 dark:text-rose-400">
+                    <?= htmlspecialchars($authError) ?>
+                </div>
+            <?php endif; ?>
+
+            <?php if ($authNotice): ?>
+                <div class="mb-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-4 py-3 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                    <?= htmlspecialchars($authNotice) ?>
+                </div>
+            <?php endif; ?>
+
+            <?php if ($isRegister): ?>
+                <form method="POST" action="/register" class="space-y-4">
+                    <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrf) ?>">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                            <label class="block text-xs font-bold mb-1">Full Name</label>
+                            <input type="text" name="name" required placeholder="e.g. Asha Juma" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold mb-1">Company / Organization</label>
+                            <input type="text" name="company_name" required placeholder="e.g. Oasis Technologies" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                        <div class="sm:col-span-2">
+                            <label class="block text-xs font-bold mb-1">Work Email</label>
+                            <input type="email" name="email" required placeholder="you@company.co.tz" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold mb-1">Currency</label>
+                            <select name="currency" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2.5 text-sm font-bold">
+                                <option value="TZS" selected>TZS (Default)</option>
+                                <option value="KES">KES</option>
+                                <option value="USD">USD ($)</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                            <label class="block text-xs font-bold mb-1">Password (min 8 chars)</label>
+                            <input type="password" name="password" required minlength="8" placeholder="••••••••" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold mb-1">Confirm Password</label>
+                            <input type="password" name="password_confirmation" required minlength="8" placeholder="••••••••" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                        </div>
+                    </div>
+
+                    <button type="submit" class="w-full rounded-xl bg-gradient-to-r from-[#29B6F6] to-[#0288D1] hover:opacity-95 py-3 text-sm font-extrabold text-white shadow-lg shadow-sky-500/20 transition">
+                        Create Account &amp; Launch Dashboard
+                    </button>
+                </form>
+
+                <p class="text-xs text-center text-slate-500 dark:text-slate-400 mt-5">
+                    Already have an account? <a href="/login" class="font-bold text-[#F47F16] hover:underline">Sign In</a>
+                </p>
+            <?php else: ?>
+                <form method="POST" action="/login" class="space-y-4">
+                    <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrf) ?>">
+                    <div>
+                        <label class="block text-xs font-bold mb-1">Work Email</label>
+                        <input type="email" name="email" required value="<?= htmlspecialchars($oldEmail) ?>" placeholder="admin@oasistech.co.tz" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold mb-1">Password</label>
+                        <input type="password" name="password" required placeholder="••••••••" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                    </div>
+
+                    <button type="submit" class="w-full rounded-xl bg-gradient-to-r from-[#29B6F6] to-[#0288D1] hover:opacity-95 py-3 text-sm font-extrabold text-white shadow-lg shadow-sky-500/20 transition">
+                        Sign In Securely
+                    </button>
+                </form>
+
+                <div class="mt-5 p-3.5 rounded-xl bg-slate-50 dark:bg-[#1A2232] border border-slate-200/80 dark:border-slate-700/80 text-xs">
+                    <p class="font-bold text-[#0288D1] dark:text-[#29B6F6] mb-1">Default Oasis Technologies Admin Account</p>
+                    <p class="text-slate-600 dark:text-slate-300">Email: <code class="font-mono font-bold">admin@oasistech.co.tz</code></p>
+                    <p class="text-slate-600 dark:text-slate-300">Password: <code class="font-mono font-bold">Password@123</code></p>
+                </div>
+
+                <p class="text-xs text-center text-slate-500 dark:text-slate-400 mt-5">
+                    New organization? <a href="/register" class="font-bold text-[#F47F16] hover:underline">Create an Account (Sign Up)</a>
+                </p>
+            <?php endif; ?>
+        </div>
+    </div>
+
+    <script>
+        function toggleAuthTheme() {
+            const h = document.documentElement;
+            if (h.classList.contains('dark')) {
+                h.classList.remove('dark'); h.classList.add('light'); localStorage.setItem('oasis_theme', 'light');
+            } else {
+                h.classList.add('dark'); h.classList.remove('light'); localStorage.setItem('oasis_theme', 'dark');
+            }
+        }
+    </script>
+</body>
+</html>
+    <?php
+    exit;
+}

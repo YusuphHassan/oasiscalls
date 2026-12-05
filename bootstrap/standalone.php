@@ -1,0 +1,879 @@
+<?php
+
+declare(strict_types=1);
+
+namespace CallsCloudStandalone;
+
+use PDO;
+
+class PortalEngine
+{
+    public PDO $pdo;
+    public string $dbPath;
+
+    public function __construct(?string $customDbPath = null)
+    {
+        $this->dbPath = $customDbPath ?: dirname(__DIR__) . '/database/database.sqlite';
+        $dir = dirname($this->dbPath);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0777, true);
+        }
+        if ($this->dbPath !== ':memory:' && !file_exists($this->dbPath)) {
+            touch($this->dbPath);
+        }
+
+        $dsn = $this->dbPath === ':memory:' ? 'sqlite::memory:' : 'sqlite:' . $this->dbPath;
+        $this->pdo = new PDO($dsn);
+        $this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $this->pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+        $this->migrate();
+    }
+
+    public function migrate(bool $seedDefault = true): void
+    {
+        $this->pdo->exec("
+            CREATE TABLE IF NOT EXISTS tenants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                slug TEXT NOT NULL UNIQUE,
+                plan_code TEXT DEFAULT 'growth',
+                billing_cycle TEXT DEFAULT 'monthly',
+                currency TEXT DEFAULT 'TZS',
+                created_at TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS portal_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT DEFAULT 'owner',
+                is_active INTEGER DEFAULT 1,
+                last_login_at TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS agents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                phone_number TEXT,
+                pairing_code TEXT NOT NULL UNIQUE,
+                device_uuid TEXT,
+                device_model TEXT,
+                tracked_sim_slot TEXT DEFAULT 'BOTH',
+                api_token TEXT UNIQUE,
+                last_sync_at TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS leads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                agent_id INTEGER,
+                external_ref TEXT,
+                name TEXT NOT NULL,
+                phone_number TEXT NOT NULL,
+                normalized_phone TEXT NOT NULL,
+                stage TEXT DEFAULT 'NEW',
+                notes TEXT,
+                assigned_campaign TEXT,
+                next_followup_at INTEGER,
+                created_at TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS call_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                agent_id INTEGER,
+                sync_hash TEXT NOT NULL UNIQUE,
+                client_phone TEXT NOT NULL,
+                normalized_phone TEXT NOT NULL,
+                contact_name TEXT,
+                call_type TEXT NOT NULL,
+                duration_seconds INTEGER DEFAULT 0,
+                call_timestamp INTEGER NOT NULL,
+                sim_slot_index INTEGER DEFAULT 0,
+                sim_slot_label TEXT DEFAULT 'SIM 1',
+                is_resolved INTEGER DEFAULT 0,
+                disposition_tag TEXT,
+                note TEXT,
+                follow_up_timestamp INTEGER,
+                local_recording_uri TEXT,
+                cloud_recording_url TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS call_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                call_log_id INTEGER NOT NULL,
+                sync_hash TEXT NOT NULL,
+                note_text TEXT,
+                disposition_tag TEXT,
+                follow_up_timestamp INTEGER,
+                created_at TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS personal_access_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tokenable_type TEXT NOT NULL,
+                tokenable_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                token TEXT NOT NULL UNIQUE,
+                abilities TEXT,
+                last_used_at TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS integration_api_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                key_prefix TEXT NOT NULL,
+                key_hash TEXT NOT NULL UNIQUE,
+                plain_preview TEXT NOT NULL,
+                scopes TEXT DEFAULT 'calls:read,reports:read,leads:read,leads:write,agents:read',
+                last_used_at TEXT,
+                is_active INTEGER DEFAULT 1,
+                created_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS webhook_endpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                signing_secret TEXT NOT NULL,
+                events TEXT DEFAULT 'call.synced,call.missed,lead.updated',
+                is_active INTEGER DEFAULT 1,
+                last_status_code INTEGER,
+                last_triggered_at TEXT,
+                last_response_snippet TEXT,
+                created_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS subscription_invoices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                invoice_number TEXT NOT NULL UNIQUE,
+                plan_code TEXT NOT NULL,
+                billing_cycle TEXT NOT NULL,
+                amount_usd REAL NOT NULL,
+                currency TEXT DEFAULT 'TZS',
+                amount_local REAL DEFAULT 0,
+                status TEXT DEFAULT 'PAID',
+                issued_at TEXT NOT NULL
+            );
+        ");
+
+        // Ensure new columns exist on already-created SQLite databases
+        $this->ensureColumn('tenants', 'plan_code', "TEXT DEFAULT 'growth'");
+        $this->ensureColumn('tenants', 'billing_cycle', "TEXT DEFAULT 'monthly'");
+        $this->ensureColumn('tenants', 'currency', "TEXT DEFAULT 'TZS'");
+        $this->ensureColumn('leads', 'external_ref', 'TEXT');
+        $this->ensureColumn('subscription_invoices', 'currency', "TEXT DEFAULT 'TZS'");
+        $this->ensureColumn('subscription_invoices', 'amount_local', 'REAL DEFAULT 0');
+
+        if ($seedDefault) {
+            $now = gmdate('Y-m-d H:i:s');
+            $count = (int) $this->pdo->query("SELECT COUNT(*) FROM tenants")->fetchColumn();
+            if ($count === 0) {
+                $this->pdo->prepare("INSERT INTO tenants (name, slug, plan_code, billing_cycle, currency, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                    ->execute(['Oasis Technologies', 'oasis-technologies', 'growth', 'monthly', 'TZS', $now, $now]);
+                $tenantId = (int) $this->pdo->lastInsertId();
+
+                $this->pdo->prepare("INSERT INTO agents (tenant_id, name, phone_number, pairing_code, tracked_sim_slot, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                    ->execute([$tenantId, 'Primary Field Agent', '+255 712 345 678', '123456', 'BOTH', $now, $now]);
+                $agentId = (int) $this->pdo->lastInsertId();
+
+                $stmtLead = $this->pdo->prepare("INSERT INTO leads (tenant_id, agent_id, name, phone_number, normalized_phone, stage, assigned_campaign, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                $stmtLead->execute([$tenantId, $agentId, 'Grace Mwangi', '0712 345 678', '712345678', 'NEW', 'Q4 Enterprise SaaS', 'Requested live demo of multi-SIM call analytics', $now, $now]);
+                $stmtLead->execute([$tenantId, $agentId, 'David Ochieng', '0722 987 654', '722987654', 'FOLLOW_UP', 'Q4 Enterprise SaaS', 'Follow up on 10-agent team onboarding', $now, $now]);
+            }
+
+            $tenantId = (int) $this->pdo->query("SELECT id FROM tenants LIMIT 1")->fetchColumn();
+
+            // Seed default Oasis Technologies Admin user if no portal_users exist yet
+            $userCount = (int) $this->pdo->query("SELECT COUNT(*) FROM portal_users")->fetchColumn();
+            if ($userCount === 0 && $tenantId > 0) {
+                $this->pdo->prepare("
+                    INSERT INTO portal_users (tenant_id, name, email, password_hash, role, is_active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'owner', 1, ?, ?)
+                ")->execute([
+                    $tenantId,
+                    'Oasis Admin',
+                    'admin@oasistech.co.tz',
+                    password_hash('Password@123', PASSWORD_DEFAULT),
+                    $now,
+                    $now,
+                ]);
+            }
+
+            // Seed a default Operational System API Key if none exists
+            $keyCount = (int) $this->pdo->query("SELECT COUNT(*) FROM integration_api_keys")->fetchColumn();
+            if ($keyCount === 0 && $tenantId > 0) {
+                $defaultKey = 'oas_live_7f9a4b2c8e1d60349f2a1b8c7d6e5f40';
+                $this->pdo->prepare("
+                    INSERT INTO integration_api_keys (tenant_id, label, key_prefix, key_hash, plain_preview, scopes, is_active, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                ")->execute([
+                    $tenantId,
+                    'Main Operational System (ERP / CRM)',
+                    substr($defaultKey, 0, 14),
+                    hash('sha256', $defaultKey),
+                    $defaultKey,
+                    'calls:read,reports:read,leads:read,leads:write,agents:read',
+                    $now,
+                ]);
+            }
+
+            // Seed initial subscription invoice if none exists
+            $invCount = (int) $this->pdo->query("SELECT COUNT(*) FROM subscription_invoices")->fetchColumn();
+            if ($invCount === 0 && $tenantId > 0) {
+                $this->pdo->prepare("
+                    INSERT INTO subscription_invoices (tenant_id, invoice_number, plan_code, billing_cycle, amount_usd, currency, amount_local, status, issued_at)
+                    VALUES (?, ?, ?, ?, ?, 'TZS', ?, 'PAID', ?)
+                ")->execute([$tenantId, 'INV-' . date('Ym') . '-001', 'growth', 'monthly', 29.00, 75000.00, $now]);
+            }
+        }
+    }
+
+    private function ensureColumn(string $table, string $column, string $definition): void
+    {
+        $cols = $this->pdo->query("PRAGMA table_info({$table})")->fetchAll();
+        foreach ($cols as $col) {
+            if (($col['name'] ?? '') === $column) {
+                return;
+            }
+        }
+        $this->pdo->exec("ALTER TABLE {$table} ADD COLUMN {$column} {$definition}");
+    }
+
+    public static function getSubscriptionPlans(): array
+    {
+        return [
+            'starter' => [
+                'code' => 'starter',
+                'name' => 'Starter',
+                'tagline' => 'For solo reps & small sales teams testing local + cloud call tracking.',
+                'monthly_tzs' => 0,
+                'annual_tzs' => 0,
+                'monthly_usd' => 0,
+                'annual_usd' => 0,
+                'monthly_kes' => 0,
+                'annual_kes' => 0,
+                'max_agents' => 2,
+                'max_api_keys' => 1,
+                'retention_days' => 30,
+                'badge' => 'Free Forever',
+                'features' => [
+                    'Up to 2 paired Android SIM devices',
+                    'All 13 Call Analytics Reports (Today / Yesterday / Last Week)',
+                    'Automatic Never Attended missed call resolution',
+                    '30-day cloud call log retention & CSV export',
+                    '1 Read-Only Operational System API Key',
+                ],
+            ],
+            'growth' => [
+                'code' => 'growth',
+                'name' => 'Growth',
+                'tagline' => 'Full Telecalling CRM, Auto-Dialer, Recording Matcher & Operational API Sync.',
+                'monthly_tzs' => 75000,
+                'annual_tzs' => 60000,
+                'monthly_usd' => 29,
+                'annual_usd' => 23,
+                'monthly_kes' => 3500,
+                'annual_kes' => 2800,
+                'max_agents' => 15,
+                'max_api_keys' => 5,
+                'retention_days' => 365,
+                'badge' => 'Most Popular',
+                'features' => [
+                    'Up to 15 paired Android SIM devices',
+                    'Two-way Android Auto-Dialer & CSV campaign leads',
+                    'Native Call Recording Matcher & in-app playback',
+                    'Full Operational System REST API (Calls, Reports, Leads)',
+                    'Real-time Outbound Webhooks to your ERP / CRM',
+                ],
+            ],
+            'enterprise' => [
+                'code' => 'enterprise',
+                'name' => 'Enterprise',
+                'tagline' => 'Unlimited devices, multi-branch teams, dedicated webhooks & priority SLA.',
+                'monthly_tzs' => 250000,
+                'annual_tzs' => 200000,
+                'monthly_usd' => 99,
+                'annual_usd' => 79,
+                'monthly_kes' => 12000,
+                'annual_kes' => 9600,
+                'max_agents' => 999,
+                'max_api_keys' => 50,
+                'retention_days' => 3650,
+                'badge' => 'Unlimited Scale',
+                'features' => [
+                    'Unlimited Android SIM devices & team branches',
+                    'Unlimited Operational System API keys & high-rate webhooks',
+                    'Custom ERP / SAP / Zoho / Odoo / Custom DB connectors',
+                    '10-year audit retention & scheduled BI exports',
+                    'Dedicated onboarding & 99.9% uptime SLA',
+                ],
+            ],
+        ];
+    }
+
+    public static function formatPrice(array $plan, string $currency, string $cycle = 'monthly'): string
+    {
+        $cur = strtoupper($currency);
+        $isAnnual = $cycle === 'annual';
+        return match ($cur) {
+            'USD' => '$' . number_format((float) ($isAnnual ? $plan['annual_usd'] : $plan['monthly_usd'])),
+            'KES' => 'KES ' . number_format((float) ($isAnnual ? $plan['annual_kes'] : $plan['monthly_kes'])),
+            default => 'TZS ' . number_format((float) ($isAnnual ? $plan['annual_tzs'] : $plan['monthly_tzs'])),
+        };
+    }
+
+    public static function planNumericAmount(array $plan, string $currency, string $cycle = 'monthly'): float
+    {
+        $cur = strtoupper($currency);
+        $isAnnual = $cycle === 'annual';
+        $monthlyUnit = match ($cur) {
+            'USD' => (float) ($isAnnual ? $plan['annual_usd'] : $plan['monthly_usd']),
+            'KES' => (float) ($isAnnual ? $plan['annual_kes'] : $plan['monthly_kes']),
+            default => (float) ($isAnnual ? $plan['annual_tzs'] : $plan['monthly_tzs']),
+        };
+        return $isAnnual ? ($monthlyUnit * 12) : $monthlyUnit;
+    }
+
+    public static function normalizePhone(string $raw): string
+    {
+        $digits = preg_replace('/\D+/', '', $raw) ?? '';
+        if ($digits === '') {
+            return trim($raw);
+        }
+        return strlen($digits) > 9 ? substr($digits, -9) : $digits;
+    }
+
+    public static function formatDuration(int $totalSeconds): string
+    {
+        $h = intdiv($totalSeconds, 3600);
+        $m = intdiv($totalSeconds % 3600, 60);
+        $s = $totalSeconds % 60;
+        return "{$h}h {$m}m {$s}s";
+    }
+
+    public static function extractAuthorizationHeader(): ?string
+    {
+        if (!empty($_SERVER['HTTP_AUTHORIZATION'])) {
+            return $_SERVER['HTTP_AUTHORIZATION'];
+        }
+        if (!empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
+            return $_SERVER['REDIRECT_HTTP_AUTHORIZATION'];
+        }
+        if (function_exists('getallheaders')) {
+            foreach (getallheaders() as $k => $v) {
+                if (strcasecmp((string) $k, 'Authorization') === 0 && !empty($v)) {
+                    return (string) $v;
+                }
+            }
+        }
+        return null;
+    }
+
+    public static function extractApiKeyHeader(): ?string
+    {
+        if (!empty($_SERVER['HTTP_X_API_KEY'])) {
+            return trim((string) $_SERVER['HTTP_X_API_KEY']);
+        }
+        if (!empty($_GET['api_key'])) {
+            return trim((string) $_GET['api_key']);
+        }
+        if (function_exists('getallheaders')) {
+            foreach (getallheaders() as $k => $v) {
+                if (strcasecmp((string) $k, 'X-API-Key') === 0 && !empty($v)) {
+                    return trim((string) $v);
+                }
+            }
+        }
+        $auth = self::extractAuthorizationHeader();
+        if ($auth && stripos($auth, 'Bearer oas_') === 0) {
+            return trim(substr($auth, 7));
+        }
+        return null;
+    }
+
+    public function authenticateExternalApiKey(?string $apiKey): ?array
+    {
+        if (!$apiKey) {
+            return null;
+        }
+        $hash = hash('sha256', trim($apiKey));
+        $stmt = $this->pdo->prepare("
+            SELECT k.*, t.name AS tenant_name, t.plan_code
+            FROM integration_api_keys k
+            JOIN tenants t ON t.id = k.tenant_id
+            WHERE k.key_hash = ? AND k.is_active = 1
+            LIMIT 1
+        ");
+        $stmt->execute([$hash]);
+        $row = $stmt->fetch();
+        if ($row) {
+            $this->pdo->prepare("UPDATE integration_api_keys SET last_used_at = ? WHERE id = ?")
+                ->execute([gmdate('Y-m-d H:i:s'), $row['id']]);
+            return $row;
+        }
+        return null;
+    }
+
+    public function computePeriodMetrics(array $calls): array
+    {
+        $totalCalls = count($calls);
+        $totalDuration = 0;
+        $incoming = 0;
+        $incomingDuration = 0;
+        $outgoing = 0;
+        $outgoingDuration = 0;
+        $missed = 0;
+        $rejected = 0;
+        $neverAttended = 0;
+        $notPickupByClient = 0;
+        $connectedCalls = 0;
+        $uniquePhones = [];
+        $dailyBounds = [];
+
+        foreach ($calls as $c) {
+            $type = strtoupper((string) $c['call_type']);
+            $dur = max(0, (int) $c['duration_seconds']);
+            $resolved = (int) $c['is_resolved'] === 1;
+            $normPhone = trim((string) ($c['normalized_phone'] ?: $c['client_phone']));
+            if ($normPhone !== '') {
+                $uniquePhones[$normPhone] = true;
+            }
+
+            $totalDuration += $dur;
+            if ($dur > 0) {
+                $connectedCalls++;
+            }
+
+            if ($type === 'INCOMING') {
+                $incoming++;
+                $incomingDuration += $dur;
+            } elseif ($type === 'OUTGOING') {
+                $outgoing++;
+                $outgoingDuration += $dur;
+                if ($dur === 0 && ($c['disposition_tag'] ?? '') !== 'Cancelled') {
+                    $notPickupByClient++;
+                }
+            } elseif ($type === 'MISSED') {
+                $missed++;
+                if (!$resolved) {
+                    $neverAttended++;
+                }
+            } elseif ($type === 'REJECTED') {
+                $rejected++;
+                if (!$resolved) {
+                    $neverAttended++;
+                }
+            }
+
+            $ts = (int) $c['call_timestamp'];
+            $tsSec = $ts > 20000000000 ? (int) floor($ts / 1000) : $ts;
+            $dayKey = date('Y-m-d', $tsSec);
+            if (!isset($dailyBounds[$dayKey])) {
+                $dailyBounds[$dayKey] = ['min' => $tsSec, 'max' => $tsSec + $dur];
+            } else {
+                $dailyBounds[$dayKey]['min'] = min($dailyBounds[$dayKey]['min'], $tsSec);
+                $dailyBounds[$dayKey]['max'] = max($dailyBounds[$dayKey]['max'], $tsSec + $dur);
+            }
+        }
+
+        $workingSeconds = 0;
+        foreach ($dailyBounds as $b) {
+            $workingSeconds += max(0, $b['max'] - $b['min']);
+        }
+        if ($workingSeconds === 0 && $totalDuration > 0) {
+            $workingSeconds = (int) round($totalDuration * 2.5);
+        }
+
+        return [
+            'total_calls' => $totalCalls,
+            'call_duration_seconds' => $totalDuration,
+            'call_duration' => self::formatDuration($totalDuration),
+            'incoming' => $incoming,
+            'incoming_duration_seconds' => $incomingDuration,
+            'incoming_duration' => $incomingDuration > 0 ? self::formatDuration($incomingDuration) : '-',
+            'outgoing' => $outgoing,
+            'outgoing_duration_seconds' => $outgoingDuration,
+            'outgoing_duration' => $outgoingDuration > 0 ? self::formatDuration($outgoingDuration) : '-',
+            'missed' => $missed,
+            'rejected' => $rejected,
+            'never_attended' => $neverAttended,
+            'not_pickup_by_client' => $notPickupByClient,
+            'unique_clients' => count($uniquePhones),
+            'working_hours_seconds' => $workingSeconds,
+            'working_hours' => self::formatDuration($workingSeconds),
+            'connected_calls' => $connectedCalls,
+            'connect_rate_percent' => $totalCalls > 0 ? round(($connectedCalls / $totalCalls) * 100, 1) : 0.0,
+        ];
+    }
+
+    public function dispatchWebhooks(int $tenantId, string $eventName, array $data): int
+    {
+        $stmt = $this->pdo->prepare("SELECT * FROM webhook_endpoints WHERE tenant_id = ? AND is_active = 1");
+        $stmt->execute([$tenantId]);
+        $hooks = $stmt->fetchAll();
+        $sent = 0;
+
+        foreach ($hooks as $hook) {
+            $subscribed = array_map('trim', explode(',', (string) $hook['events']));
+            if (!in_array($eventName, $subscribed, true) && !in_array('*', $subscribed, true)) {
+                continue;
+            }
+
+            $bodyJson = json_encode([
+                'event' => $eventName,
+                'tenant_id' => $tenantId,
+                'timestamp' => gmdate('c'),
+                'data' => $data,
+            ], JSON_UNESCAPED_SLASHES);
+
+            $signature = hash_hmac('sha256', (string) $bodyJson, (string) $hook['signing_secret']);
+            $statusCode = 0;
+            $snippet = '';
+
+            if (function_exists('curl_init')) {
+                $ch = curl_init($hook['target_url']);
+                curl_setopt_array($ch, [
+                    CURLOPT_POST => true,
+                    CURLOPT_POSTFIELDS => $bodyJson,
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_TIMEOUT => 4,
+                    CURLOPT_CONNECTTIMEOUT => 3,
+                    CURLOPT_HTTPHEADER => [
+                        'Content-Type: application/json',
+                        'X-Oasis-Event: ' . $eventName,
+                        'X-Oasis-Signature: sha256=' . $signature,
+                    ],
+                ]);
+                $resp = curl_exec($ch);
+                $statusCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $err = curl_error($ch);
+                curl_close($ch);
+                $snippet = $err !== '' ? ('ERR: ' . $err) : substr((string) $resp, 0, 180);
+            }
+
+            $this->pdo->prepare("
+                UPDATE webhook_endpoints
+                SET last_status_code = ?, last_triggered_at = ?, last_response_snippet = ?
+                WHERE id = ?
+            ")->execute([$statusCode, gmdate('Y-m-d H:i:s'), $snippet ?: 'OK', $hook['id']]);
+            $sent++;
+        }
+
+        return $sent;
+    }
+
+    public function apiPair(array $payload): array
+    {
+        $rawCode = trim((string) ($payload['pairing_code'] ?? ''));
+        $digitsOnly = preg_replace('/\D+/', '', $rawCode) ?? '';
+        $deviceUuid = trim((string) ($payload['device_uuid'] ?? ''));
+        $deviceModel = trim((string) ($payload['device_model'] ?? 'Android Device'));
+        $trackedSimSlot = trim((string) ($payload['tracked_sim_slot'] ?? 'BOTH'));
+
+        if ($rawCode === '' || $deviceUuid === '') {
+            return [422, ['message' => 'A valid 6-digit pairing_code and device_uuid are required.']];
+        }
+
+        // Allow exact 6-digit pairing code OR tenant connect alias OAS-0226-1106 -> primary agent
+        $stmt = $this->pdo->prepare("
+            SELECT a.*, t.name AS tenant_name
+            FROM agents a
+            JOIN tenants t ON t.id = a.tenant_id
+            WHERE a.pairing_code = ? OR a.pairing_code = ?
+            LIMIT 1
+        ");
+        $stmt->execute([$rawCode, $digitsOnly]);
+        $agent = $stmt->fetch();
+
+        if (!$agent && strtoupper($rawCode) === 'OAS-0226-1106') {
+            $agent = $this->pdo->query("
+                SELECT a.*, t.name AS tenant_name
+                FROM agents a
+                JOIN tenants t ON t.id = a.tenant_id
+                ORDER BY a.id ASC
+                LIMIT 1
+            ")->fetch();
+        }
+
+        if (!$agent) {
+            return [422, ['message' => 'Invalid pairing code. Use the 6-digit code shown on Agents & Devices (default: 123456).']];
+        }
+
+        $rawToken = bin2hex(random_bytes(24));
+        $plainTextToken = $agent['id'] . '|' . $rawToken;
+        $hashedToken = hash('sha256', $rawToken);
+        $now = gmdate('Y-m-d H:i:s');
+
+        $this->pdo->prepare("
+            UPDATE agents
+            SET device_uuid = ?, device_model = ?, tracked_sim_slot = ?, api_token = ?, last_sync_at = ?, updated_at = ?
+            WHERE id = ?
+        ")->execute([$deviceUuid, $deviceModel ?: 'Android Device', $trackedSimSlot ?: 'BOTH', $hashedToken, $now, $now, $agent['id']]);
+
+        $this->pdo->prepare("
+            INSERT INTO personal_access_tokens (tokenable_type, tokenable_id, name, token, abilities, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ")->execute(['App\\Models\\Agent', $agent['id'], $deviceUuid, $hashedToken, '["*"]', $now, $now]);
+
+        return [200, [
+            'status' => 'paired',
+            'token' => $plainTextToken,
+            'access_token' => $plainTextToken,
+            'tenant_id' => (int) $agent['tenant_id'],
+            'tenant_name' => $agent['tenant_name'],
+            'agent_id' => (int) $agent['id'],
+            'agent_name' => $agent['name'],
+        ]];
+    }
+
+    public function authenticateBearer(?string $authHeader): ?array
+    {
+        if (!$authHeader || stripos($authHeader, 'Bearer ') !== 0) {
+            return null;
+        }
+        $bearer = trim(substr($authHeader, 7));
+        if ($bearer === '') {
+            return null;
+        }
+        $parts = explode('|', $bearer, 2);
+        $rawToken = count($parts) === 2 ? $parts[1] : $bearer;
+        $hashed = hash('sha256', $rawToken);
+
+        $stmt = $this->pdo->prepare("
+            SELECT a.*
+            FROM personal_access_tokens pat
+            JOIN agents a ON a.id = pat.tokenable_id
+            WHERE pat.token = ?
+            LIMIT 1
+        ");
+        $stmt->execute([$hashed]);
+        $agent = $stmt->fetch();
+        if ($agent) {
+            return $agent;
+        }
+
+        $stmtFallback = $this->pdo->prepare("SELECT * FROM agents WHERE api_token = ? LIMIT 1");
+        $stmtFallback->execute([$hashed]);
+        return $stmtFallback->fetch() ?: null;
+    }
+
+    public function apiBatchSync(array $agent, array $payload): array
+    {
+        $calls = $payload['calls'] ?? null;
+        if (!is_array($calls)) {
+            return [422, ['message' => 'calls array is required']];
+        }
+
+        $tenantId = (int) $agent['tenant_id'];
+        $agentId = (int) $agent['id'];
+        $now = gmdate('Y-m-d H:i:s');
+        $syncedHashes = [];
+        $syncedItemsForWebhook = [];
+
+        foreach ($calls as $item) {
+            $syncHash = trim((string) ($item['sync_hash'] ?? ''));
+            $clientPhone = trim((string) ($item['phone_number'] ?? ''));
+            if ($syncHash === '' || $clientPhone === '') {
+                continue;
+            }
+            $normalizedPhone = !empty($item['normalized_number'])
+                ? trim((string) $item['normalized_number'])
+                : self::normalizePhone($clientPhone);
+            $callType = strtoupper(trim((string) ($item['call_type'] ?? 'INCOMING')));
+            $durationSeconds = max(0, (int) ($item['duration_seconds'] ?? 0));
+            $callTimestamp = (int) ($item['call_timestamp'] ?? (time() * 1000));
+            $simSlotIndex = (int) ($item['sim_slot_index'] ?? 0);
+            $simSlotLabel = trim((string) ($item['sim_slot_label'] ?? 'SIM 1'));
+
+            $isConnected = ($durationSeconds > 0) || ($callType === 'OUTGOING');
+            $isResolved = $isConnected ? 1 : (!empty($item['is_resolved']) ? 1 : 0);
+
+            if ($isResolved === 0 && in_array($callType, ['MISSED', 'REJECTED'], true)) {
+                $checkLater = $this->pdo->prepare("
+                    SELECT 1 FROM call_logs
+                    WHERE tenant_id = ?
+                      AND (client_phone = ? OR normalized_phone = ?)
+                      AND call_timestamp >= ?
+                      AND (duration_seconds > 0 OR call_type = 'OUTGOING')
+                    LIMIT 1
+                ");
+                $checkLater->execute([$tenantId, $clientPhone, $normalizedPhone, $callTimestamp]);
+                if ($checkLater->fetchColumn()) {
+                    $isResolved = 1;
+                }
+            }
+
+            $existingStmt = $this->pdo->prepare("SELECT id FROM call_logs WHERE sync_hash = ? LIMIT 1");
+            $existingStmt->execute([$syncHash]);
+            $existingId = $existingStmt->fetchColumn();
+
+            if ($existingId) {
+                $this->pdo->prepare("
+                    UPDATE call_logs
+                    SET tenant_id = ?, agent_id = ?, client_phone = ?, normalized_phone = ?, contact_name = ?,
+                        call_type = ?, duration_seconds = ?, call_timestamp = ?, sim_slot_index = ?, sim_slot_label = ?,
+                        is_resolved = ?, disposition_tag = ?, note = ?, follow_up_timestamp = ?,
+                        local_recording_uri = ?, cloud_recording_url = ?, updated_at = ?
+                    WHERE id = ?
+                ")->execute([
+                    $tenantId,
+                    $agentId,
+                    $clientPhone,
+                    $normalizedPhone,
+                    $item['contact_name'] ?? null,
+                    $callType,
+                    $durationSeconds,
+                    $callTimestamp,
+                    $simSlotIndex,
+                    $simSlotLabel,
+                    $isResolved,
+                    $item['disposition_tag'] ?? null,
+                    $item['note'] ?? null,
+                    $item['follow_up_timestamp'] ?? null,
+                    $item['local_recording_uri'] ?? null,
+                    $item['cloud_recording_url'] ?? null,
+                    $now,
+                    $existingId,
+                ]);
+                $callLogId = (int) $existingId;
+            } else {
+                $this->pdo->prepare("
+                    INSERT INTO call_logs (
+                        tenant_id, agent_id, sync_hash, client_phone, normalized_phone, contact_name,
+                        call_type, duration_seconds, call_timestamp, sim_slot_index, sim_slot_label,
+                        is_resolved, disposition_tag, note, follow_up_timestamp,
+                        local_recording_uri, cloud_recording_url, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ")->execute([
+                    $tenantId,
+                    $agentId,
+                    $syncHash,
+                    $clientPhone,
+                    $normalizedPhone,
+                    $item['contact_name'] ?? null,
+                    $callType,
+                    $durationSeconds,
+                    $callTimestamp,
+                    $simSlotIndex,
+                    $simSlotLabel,
+                    $isResolved,
+                    $item['disposition_tag'] ?? null,
+                    $item['note'] ?? null,
+                    $item['follow_up_timestamp'] ?? null,
+                    $item['local_recording_uri'] ?? null,
+                    $item['cloud_recording_url'] ?? null,
+                    $now,
+                    $now,
+                ]);
+                $callLogId = (int) $this->pdo->lastInsertId();
+            }
+
+            if (!empty($item['note']) || !empty($item['disposition_tag']) || !empty($item['follow_up_timestamp'])) {
+                $this->pdo->prepare("DELETE FROM call_notes WHERE call_log_id = ?")->execute([$callLogId]);
+                $this->pdo->prepare("
+                    INSERT INTO call_notes (tenant_id, call_log_id, sync_hash, note_text, disposition_tag, follow_up_timestamp, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ")->execute([
+                    $tenantId,
+                    $callLogId,
+                    $syncHash,
+                    $item['note'] ?? null,
+                    $item['disposition_tag'] ?? null,
+                    $item['follow_up_timestamp'] ?? null,
+                    $now,
+                    $now,
+                ]);
+            }
+
+            if ($isConnected) {
+                $this->pdo->prepare("
+                    UPDATE call_logs
+                    SET is_resolved = 1, updated_at = ?
+                    WHERE tenant_id = ?
+                      AND call_type IN ('MISSED', 'REJECTED')
+                      AND is_resolved = 0
+                      AND call_timestamp <= ?
+                      AND (client_phone = ? OR normalized_phone = ?)
+                ")->execute([$now, $tenantId, $callTimestamp, $clientPhone, $normalizedPhone]);
+            }
+
+            $syncedHashes[] = $syncHash;
+            $syncedItemsForWebhook[] = [
+                'sync_hash' => $syncHash,
+                'phone_number' => $clientPhone,
+                'contact_name' => $item['contact_name'] ?? null,
+                'call_type' => $callType,
+                'duration_seconds' => $durationSeconds,
+                'call_timestamp' => $callTimestamp,
+                'disposition_tag' => $item['disposition_tag'] ?? null,
+                'note' => $item['note'] ?? null,
+                'agent_name' => $agent['name'] ?? 'Agent',
+            ];
+        }
+
+        $this->pdo->prepare("UPDATE agents SET last_sync_at = ?, updated_at = ? WHERE id = ?")
+            ->execute([$now, $now, $agentId]);
+
+        if (!empty($syncedItemsForWebhook)) {
+            $this->dispatchWebhooks($tenantId, 'call.synced', [
+                'agent_id' => $agentId,
+                'synced_count' => count($syncedItemsForWebhook),
+                'calls' => array_slice($syncedItemsForWebhook, 0, 25),
+            ]);
+        }
+
+        return [200, [
+            'status' => 'ok',
+            'synced_count' => count($syncedHashes),
+            'synced_hashes' => $syncedHashes,
+        ]];
+    }
+
+    public function apiAssignedLeads(array $agent): array
+    {
+        $stmt = $this->pdo->prepare("
+            SELECT id, external_ref, name, phone_number, normalized_phone, stage, notes, assigned_campaign, next_followup_at
+            FROM leads
+            WHERE tenant_id = ? AND (agent_id = ? OR agent_id IS NULL)
+            ORDER BY id DESC
+        ");
+        $stmt->execute([(int) $agent['tenant_id'], (int) $agent['id']]);
+        $rows = $stmt->fetchAll();
+
+        $leads = array_map(fn (array $r) => [
+            'id' => (int) $r['id'],
+            'external_ref' => $r['external_ref'],
+            'name' => $r['name'],
+            'phone_number' => $r['phone_number'],
+            'normalized_phone' => $r['normalized_phone'],
+            'stage' => $r['stage'],
+            'notes' => $r['notes'],
+            'assigned_campaign' => $r['assigned_campaign'],
+            'next_followup_at' => $r['next_followup_at'] !== null ? (int) $r['next_followup_at'] : null,
+        ], $rows);
+
+        return [200, [
+            'status' => 'ok',
+            'leads' => $leads,
+        ]];
+    }
+}
