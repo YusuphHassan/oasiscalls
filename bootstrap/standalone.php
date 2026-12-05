@@ -179,9 +179,52 @@ class PortalEngine
         $this->ensureColumn('tenants', 'plan_code', "TEXT DEFAULT 'growth'");
         $this->ensureColumn('tenants', 'billing_cycle', "TEXT DEFAULT 'monthly'");
         $this->ensureColumn('tenants', 'currency', "TEXT DEFAULT 'TZS'");
+        $this->ensureColumn('tenants', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
+        $this->ensureColumn('portal_users', 'is_super_admin', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('leads', 'external_ref', 'TEXT');
         $this->ensureColumn('subscription_invoices', 'currency', "TEXT DEFAULT 'TZS'");
         $this->ensureColumn('subscription_invoices', 'amount_local', 'REAL DEFAULT 0');
+
+        // Dynamic Subscription Plans table (editable from Super Admin)
+        $this->pdo->exec("
+            CREATE TABLE IF NOT EXISTS subscription_plans (
+                code TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                tagline TEXT,
+                monthly_tzs REAL NOT NULL DEFAULT 0,
+                annual_tzs REAL NOT NULL DEFAULT 0,
+                monthly_usd REAL NOT NULL DEFAULT 0,
+                annual_usd REAL NOT NULL DEFAULT 0,
+                monthly_kes REAL NOT NULL DEFAULT 0,
+                annual_kes REAL NOT NULL DEFAULT 0,
+                max_agents INTEGER NOT NULL DEFAULT 2,
+                max_api_keys INTEGER NOT NULL DEFAULT 1,
+                retention_days INTEGER NOT NULL DEFAULT 30,
+                badge TEXT,
+                updated_at TEXT
+            );
+        ");
+
+        $planRowsCount = (int) $this->pdo->query("SELECT COUNT(*) FROM subscription_plans")->fetchColumn();
+        if ($planRowsCount === 0) {
+            $nowPlan = gmdate('Y-m-d H:i:s');
+            $stmtPlan = $this->pdo->prepare("
+                INSERT OR IGNORE INTO subscription_plans (
+                    code, name, tagline, monthly_tzs, annual_tzs, monthly_usd, annual_usd,
+                    monthly_kes, annual_kes, max_agents, max_api_keys, retention_days, badge, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            foreach (self::getSubscriptionPlans() as $code => $p) {
+                $stmtPlan->execute([
+                    $code, $p['name'], $p['tagline'],
+                    $p['monthly_tzs'], $p['annual_tzs'],
+                    $p['monthly_usd'], $p['annual_usd'],
+                    $p['monthly_kes'], $p['annual_kes'],
+                    $p['max_agents'], $p['max_api_keys'], $p['retention_days'],
+                    $p['badge'], $nowPlan,
+                ]);
+            }
+        }
 
         if ($seedDefault) {
             $now = gmdate('Y-m-d H:i:s');
@@ -206,8 +249,8 @@ class PortalEngine
             $userCount = (int) $this->pdo->query("SELECT COUNT(*) FROM portal_users")->fetchColumn();
             if ($userCount === 0 && $tenantId > 0) {
                 $this->pdo->prepare("
-                    INSERT INTO portal_users (tenant_id, name, email, password_hash, role, is_active, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'owner', 1, ?, ?)
+                    INSERT INTO portal_users (tenant_id, name, email, password_hash, role, is_active, is_super_admin, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'owner', 1, 1, ?, ?)
                 ")->execute([
                     $tenantId,
                     'Oasis Admin',
@@ -216,6 +259,23 @@ class PortalEngine
                     $now,
                     $now,
                 ]);
+            }
+
+            // Guarantee platform Super Admin flags are always intact
+            $this->pdo->exec("UPDATE portal_users SET is_super_admin = 1 WHERE LOWER(email) = 'admin@oasistech.co.tz'");
+            $envSuperAdmins = trim((string) (getenv('SUPER_ADMIN_EMAILS') ?: ''));
+            if ($envSuperAdmins !== '') {
+                $stmtSa = $this->pdo->prepare("UPDATE portal_users SET is_super_admin = 1 WHERE LOWER(email) = ?");
+                foreach (explode(',', $envSuperAdmins) as $saEmail) {
+                    $cleanEmail = strtolower(trim($saEmail));
+                    if ($cleanEmail !== '') {
+                        $stmtSa->execute([$cleanEmail]);
+                    }
+                }
+            }
+            $saCount = (int) $this->pdo->query("SELECT COUNT(*) FROM portal_users WHERE is_super_admin = 1")->fetchColumn();
+            if ($saCount === 0) {
+                $this->pdo->exec("UPDATE portal_users SET is_super_admin = 1 WHERE id = (SELECT MIN(id) FROM portal_users)");
             }
 
             // Seed a default Operational System API Key if none exists
@@ -256,6 +316,37 @@ class PortalEngine
             }
         }
         $this->pdo->exec("ALTER TABLE {$table} ADD COLUMN {$column} {$definition}");
+    }
+
+    public function getActiveSubscriptionPlans(): array
+    {
+        $defaults = self::getSubscriptionPlans();
+        try {
+            $rows = $this->pdo->query("SELECT * FROM subscription_plans")->fetchAll();
+            foreach ($rows as $r) {
+                $code = (string) ($r['code'] ?? '');
+                if ($code === '' || !isset($defaults[$code])) {
+                    continue;
+                }
+                $defaults[$code]['name'] = (string) ($r['name'] ?: $defaults[$code]['name']);
+                $defaults[$code]['tagline'] = (string) ($r['tagline'] !== null && $r['tagline'] !== '' ? $r['tagline'] : $defaults[$code]['tagline']);
+                $defaults[$code]['monthly_tzs'] = (float) $r['monthly_tzs'];
+                $defaults[$code]['annual_tzs'] = (float) $r['annual_tzs'];
+                $defaults[$code]['monthly_usd'] = (float) $r['monthly_usd'];
+                $defaults[$code]['annual_usd'] = (float) $r['annual_usd'];
+                $defaults[$code]['monthly_kes'] = (float) $r['monthly_kes'];
+                $defaults[$code]['annual_kes'] = (float) $r['annual_kes'];
+                $defaults[$code]['max_agents'] = max(1, (int) $r['max_agents']);
+                $defaults[$code]['max_api_keys'] = max(1, (int) $r['max_api_keys']);
+                $defaults[$code]['retention_days'] = max(7, (int) $r['retention_days']);
+                if (!empty($r['badge'])) {
+                    $defaults[$code]['badge'] = (string) $r['badge'];
+                }
+            }
+        } catch (\Throwable $e) {
+            // Fallback gracefully to static defaults
+        }
+        return $defaults;
     }
 
     public static function getSubscriptionPlans(): array
@@ -595,7 +686,7 @@ class PortalEngine
 
         // Allow exact 6-digit pairing code OR tenant connect alias OAS-0226-1106 -> primary agent
         $stmt = $this->pdo->prepare("
-            SELECT a.*, t.name AS tenant_name
+            SELECT a.*, t.name AS tenant_name, t.plan_code AS tenant_plan_code, COALESCE(t.is_active, 1) AS tenant_is_active
             FROM agents a
             JOIN tenants t ON t.id = a.tenant_id
             WHERE a.pairing_code = ? OR a.pairing_code = ?
@@ -606,7 +697,7 @@ class PortalEngine
 
         if (!$agent && strtoupper($rawCode) === 'OAS-0226-1106') {
             $agent = $this->pdo->query("
-                SELECT a.*, t.name AS tenant_name
+                SELECT a.*, t.name AS tenant_name, t.plan_code AS tenant_plan_code, COALESCE(t.is_active, 1) AS tenant_is_active
                 FROM agents a
                 JOIN tenants t ON t.id = a.tenant_id
                 ORDER BY a.id ASC
@@ -615,13 +706,65 @@ class PortalEngine
         }
 
         if (!$agent) {
-            return [422, ['message' => 'Invalid pairing code. Use the 6-digit code shown on Agents & Devices (default: 123456).']];
+            return [422, ['message' => 'Invalid pairing code. Use a 6-digit code from Agents & SIM Devices.']];
+        }
+
+        if ((int) ($agent['tenant_is_active'] ?? 1) !== 1) {
+            return [403, ['message' => 'This organization account has been deactivated. Please contact Oasis Technologies support.']];
+        }
+
+        $tenantId = (int) $agent['tenant_id'];
+        $now = gmdate('Y-m-d H:i:s');
+
+        // Multi-Phone Support on the Same Account:
+        // 1. If this exact physical device_uuid is already paired under this tenant, reuse its agent slot cleanly.
+        $existingDeviceStmt = $this->pdo->prepare("
+            SELECT a.*, t.name AS tenant_name
+            FROM agents a
+            JOIN tenants t ON t.id = a.tenant_id
+            WHERE a.tenant_id = ? AND a.device_uuid = ?
+            LIMIT 1
+        ");
+        $existingDeviceStmt->execute([$tenantId, $deviceUuid]);
+        $existingDevice = $existingDeviceStmt->fetch();
+
+        if ($existingDevice) {
+            $agent = $existingDevice;
+        } elseif (!empty($agent['device_uuid']) && $agent['device_uuid'] !== $deviceUuid) {
+            // 2. The entered pairing code is already used by another phone — automatically add a new phone slot
+            //    under the same account (up to the tenant's active plan max_agents limit)!
+            $plans = $this->getActiveSubscriptionPlans();
+            $planCode = (string) ($agent['tenant_plan_code'] ?? 'growth');
+            $maxAgents = (int) ($plans[$planCode]['max_agents'] ?? 15);
+            $currentCount = (int) $this->pdo->query("SELECT COUNT(*) FROM agents WHERE tenant_id = {$tenantId}")->fetchColumn();
+
+            if ($currentCount >= $maxAgents) {
+                return [403, [
+                    'message' => "Phone limit reached ({$currentCount}/{$maxAgents} phones on your current plan). Upgrade your plan or remove an old phone in Agents & SIM Devices.",
+                ]];
+            }
+
+            do {
+                $newCode = str_pad((string) random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
+                $chk = $this->pdo->prepare("SELECT 1 FROM agents WHERE pairing_code = ?");
+                $chk->execute([$newCode]);
+            } while ($chk->fetchColumn());
+
+            $phoneLabel = ($deviceModel !== '' ? $deviceModel : 'Android Phone') . ' #' . ($currentCount + 1);
+            $this->pdo->prepare("
+                INSERT INTO agents (tenant_id, name, phone_number, pairing_code, device_uuid, device_model, tracked_sim_slot, created_at, updated_at)
+                VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)
+            ")->execute([$tenantId, $phoneLabel, $newCode, $deviceUuid, $deviceModel ?: 'Android Device', $trackedSimSlot ?: 'BOTH', $now, $now]);
+            $newAgentId = (int) $this->pdo->lastInsertId();
+
+            $agent['id'] = $newAgentId;
+            $agent['name'] = $phoneLabel;
+            $agent['pairing_code'] = $newCode;
         }
 
         $rawToken = bin2hex(random_bytes(24));
         $plainTextToken = $agent['id'] . '|' . $rawToken;
         $hashedToken = hash('sha256', $rawToken);
-        $now = gmdate('Y-m-d H:i:s');
 
         $this->pdo->prepare("
             UPDATE agents
@@ -638,7 +781,7 @@ class PortalEngine
             'status' => 'paired',
             'token' => $plainTextToken,
             'access_token' => $plainTextToken,
-            'tenant_id' => (int) $agent['tenant_id'],
+            'tenant_id' => $tenantId,
             'tenant_name' => $agent['tenant_name'],
             'agent_id' => (int) $agent['id'],
             'agent_name' => $agent['name'],
@@ -659,21 +802,29 @@ class PortalEngine
         $hashed = hash('sha256', $rawToken);
 
         $stmt = $this->pdo->prepare("
-            SELECT a.*
+            SELECT a.*, COALESCE(t.is_active, 1) AS tenant_is_active
             FROM personal_access_tokens pat
             JOIN agents a ON a.id = pat.tokenable_id
+            JOIN tenants t ON t.id = a.tenant_id
             WHERE pat.token = ?
             LIMIT 1
         ");
         $stmt->execute([$hashed]);
         $agent = $stmt->fetch();
         if ($agent) {
-            return $agent;
+            return ((int) ($agent['tenant_is_active'] ?? 1) === 1) ? $agent : null;
         }
 
-        $stmtFallback = $this->pdo->prepare("SELECT * FROM agents WHERE api_token = ? LIMIT 1");
+        $stmtFallback = $this->pdo->prepare("
+            SELECT a.*, COALESCE(t.is_active, 1) AS tenant_is_active
+            FROM agents a
+            JOIN tenants t ON t.id = a.tenant_id
+            WHERE a.api_token = ?
+            LIMIT 1
+        ");
         $stmtFallback->execute([$hashed]);
-        return $stmtFallback->fetch() ?: null;
+        $fallback = $stmtFallback->fetch();
+        return ($fallback && (int) ($fallback['tenant_is_active'] ?? 1) === 1) ? $fallback : null;
     }
 
     public function apiBatchSync(array $agent, array $payload): array

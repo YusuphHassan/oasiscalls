@@ -8,6 +8,7 @@ require_once __DIR__ . '/standalone.php';
 require_once __DIR__ . '/external_api.php';
 require_once __DIR__ . '/portal_auth.php';
 require_once __DIR__ . '/report_export.php';
+require_once __DIR__ . '/super_admin.php';
 
 use CallsCloudStandalone\PortalEngine;
 
@@ -45,12 +46,15 @@ if ($method === 'POST' && !oasisVerifyCsrf()) {
 }
 
 $csrfToken = oasisCsrfToken();
+$isSuperAdmin = oasisIsSuperAdmin($currentUser);
+handleOasisSuperAdminActions($engine, $currentUser, $method, $uri);
+
 $tenantId = (int) $currentUser['tenant_id'];
 $tenantStmt = $pdo->prepare("SELECT * FROM tenants WHERE id = ? LIMIT 1");
 $tenantStmt->execute([$tenantId]);
 $tenant = $tenantStmt->fetch();
 $now = gmdate('Y-m-d H:i:s');
-$plans = PortalEngine::getSubscriptionPlans();
+$plans = $engine->getActiveSubscriptionPlans();
 
 // =========================================================================
 // Web Portal Interactive Actions (POST / Download)
@@ -133,7 +137,38 @@ if ($method === 'POST' && $uri === '/agents') {
     $pdo->prepare("INSERT INTO agents (tenant_id, name, phone_number, pairing_code, tracked_sim_slot, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         ->execute([$tenantId, $name, $phone ?: null, $code, $simSlot ?: 'BOTH', $now, $now]);
 
-    $_SESSION['flash_status'] = "Agent '{$name}' created! Pair Android device with 6-digit code: {$code}";
+    $_SESSION['flash_status'] = "Phone slot '{$name}' created! Pair the Android phone with 6-digit code: {$code}";
+    header('Location: /?tab=agents');
+    exit;
+}
+
+if ($method === 'POST' && $uri === '/agents/unpair') {
+    $agentId = (int) ($_POST['agent_id'] ?? 0);
+    if ($agentId > 0) {
+        $pdo->prepare("UPDATE agents SET device_uuid = NULL, device_model = NULL, api_token = NULL, updated_at = ? WHERE id = ? AND tenant_id = ?")
+            ->execute([$now, $agentId, $tenantId]);
+        $pdo->prepare("DELETE FROM personal_access_tokens WHERE tokenable_type = 'App\\Models\\Agent' AND tokenable_id = ?")
+            ->execute([$agentId]);
+        $_SESSION['flash_status'] = 'Phone unpaired successfully. You can now pair a new Android device with that code.';
+    }
+    header('Location: /?tab=agents');
+    exit;
+}
+
+if ($method === 'POST' && $uri === '/agents/delete') {
+    $agentId = (int) ($_POST['agent_id'] ?? 0);
+    $totalSlots = (int) $pdo->query("SELECT COUNT(*) FROM agents WHERE tenant_id = {$tenantId}")->fetchColumn();
+    if ($agentId > 0 && $totalSlots > 1) {
+        $pdo->prepare("DELETE FROM personal_access_tokens WHERE tokenable_type = 'App\\Models\\Agent' AND tokenable_id = ?")
+            ->execute([$agentId]);
+        $pdo->prepare("UPDATE call_logs SET agent_id = NULL WHERE agent_id = ? AND tenant_id = ?")
+            ->execute([$agentId, $tenantId]);
+        $pdo->prepare("DELETE FROM agents WHERE id = ? AND tenant_id = ?")
+            ->execute([$agentId, $tenantId]);
+        $_SESSION['flash_status'] = 'Removed extra phone slot from this account.';
+    } else {
+        $_SESSION['flash_error'] = 'You must keep at least 1 primary phone slot on your account.';
+    }
     header('Location: /?tab=agents');
     exit;
 }
@@ -612,11 +647,11 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title><?= htmlspecialchars($tenant['name']) ?> — Oasis Call Intelligence</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=4">
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=4">
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=4">
+    <link rel="shortcut icon" href="/favicon.ico?v=4">
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=4">
     <meta name="theme-color" content="#0F172A">
     <script>
         (function() {
@@ -689,6 +724,14 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                     ['tab' => 'users', 'label' => 'Team Users & Auth', 'badge' => count($portalUsers), 'icon' => '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>'],
                     ['tab' => 'settings', 'label' => 'Settings', 'badge' => null, 'icon' => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>'],
                 ];
+                if ($isSuperAdmin) {
+                    $nav[] = [
+                        'tab' => 'superadmin',
+                        'label' => 'Super Admin',
+                        'badge' => 'OWNER',
+                        'icon' => '<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>',
+                    ];
+                }
                 foreach ($nav as $item):
                     $isActive = $activeTab === $item['tab'];
                 ?>
@@ -719,9 +762,12 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
             <div class="rounded-xl bg-gradient-to-br from-[#1A1D21] to-[#262E3B] p-3.5 text-white">
                 <div class="flex items-center justify-between text-[11px] text-slate-300 mb-1">
                     <span>Android Pairing Code</span>
-                    <span class="flex items-center gap-1 text-emerald-400 font-semibold"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>Live</span>
+                    <span class="flex items-center gap-1 text-emerald-400 font-semibold"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span><?= $pairedDevicesCount ?>/<?= (int) $activePlan['max_agents'] ?></span>
                 </div>
-                <div class="font-mono text-lg font-extrabold tracking-widest text-[#F47F16]"><?= htmlspecialchars($primaryPairingCode) ?></div>
+                <div class="flex items-center justify-between gap-2">
+                    <div class="font-mono text-lg font-extrabold tracking-widest text-[#F47F16]"><?= htmlspecialchars($primaryPairingCode) ?></div>
+                    <a href="/?tab=agents" class="px-2 py-1 rounded-lg bg-[#29B6F6]/20 hover:bg-[#29B6F6] text-[#38BDF8] hover:text-white text-[10px] font-bold transition">+ Add Phone</a>
+                </div>
                 <p class="text-[10px] text-slate-400 mt-1 truncate"><?= htmlspecialchars($portalBaseUrl) ?></p>
             </div>
 
@@ -753,6 +799,7 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                             'api' => 'Operational System API & Webhooks',
                             'billing' => 'Subscription Plans & Billing (' . $currency . ')',
                             'users' => 'Team Users & Portal Security',
+                            'superadmin' => 'Super Admin Control Center',
                             'settings' => 'Workspace Settings',
                             default => 'Executive Call Intelligence',
                         } ?>
@@ -773,11 +820,9 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                     <span><?= htmlspecialchars($activePlan['name']) ?> Plan</span>
                 </a>
 
-                <form method="POST" action="/data/simulate-sync" class="hidden md:block">
-                    <button type="submit" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-[#29B6F6] hover:text-white text-xs font-semibold text-slate-700 dark:text-slate-200 transition">
-                        + Test Live Sync
-                    </button>
-                </form>
+                <a href="/?tab=agents" class="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-[#29B6F6] hover:text-white text-xs font-semibold text-slate-700 dark:text-slate-200 transition">
+                    + Connect Phone (<?= $pairedDevicesCount ?>)
+                </a>
 
                 <button type="button" onclick="toggleOasisTheme()"
                         class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#29B6F6] text-xs font-semibold transition">
@@ -862,8 +907,8 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                         </div>
                     </div>
 
-                    <!-- Custom Date Range & Agent Filter Row -->
-                    <form method="GET" action="/" id="dashCustomDateForm" class="<?= $dateScope === 'custom' || count($agents) > 1 ? 'flex' : 'hidden' ?> flex-wrap items-end gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <!-- Always-Visible Custom Date Range & Agent Filter Row -->
+                    <form method="GET" action="/" id="dashCustomDateForm" class="flex flex-wrap items-end gap-3 pt-2.5 border-t border-slate-100 dark:border-slate-800">
                         <input type="hidden" name="tab" value="summary">
                         <input type="hidden" name="range" id="dashRangeHidden" value="custom">
                         <div>
@@ -1577,42 +1622,54 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                 </div>
 
             <?php elseif ($activeTab === 'agents'): ?>
-                <!-- Agents & SIM Devices -->
+                <!-- Multi-Phone Connection & Agents / SIM Devices -->
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
                     <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                        <h3 class="text-base font-bold mb-1">Add Field Agent &amp; Pairing Code</h3>
-                        <p class="text-xs text-slate-500 mb-4">Plan usage: <strong><?= count($agents) ?> / <?= $activePlan['max_agents'] ?></strong> devices</p>
-                        <form method="POST" action="/agents" class="space-y-4">
-                            <input type="text" name="name" required placeholder="Agent Full Name" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm">
+                        <div class="flex items-center justify-between mb-1">
+                            <h3 class="text-base font-bold">Connect Another Phone</h3>
+                            <span class="px-2.5 py-0.5 rounded-full bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] text-xs font-extrabold">
+                                <?= count($agents) ?> / <?= (int) $activePlan['max_agents'] ?>
+                            </span>
+                        </div>
+                        <p class="text-xs text-slate-500 mb-4">Connect multiple Android phones under <strong><?= htmlspecialchars($tenant['name']) ?></strong>. Each phone gets its own agent profile &amp; 6-digit pairing code.</p>
+
+                        <form method="POST" action="/agents" class="space-y-3.5">
+                            <input type="text" name="name" required placeholder="Phone / Agent Label (e.g. Reception Phone, Sales 2)" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm">
                             <input type="text" name="phone_number" placeholder="Work SIM Number (Optional)" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm">
                             <select name="tracked_sim_slot" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm">
                                 <option value="BOTH">Track Both SIMs</option>
                                 <option value="SIM_1">Track SIM 1 Only</option>
                                 <option value="SIM_2">Track SIM 2 Only</option>
                             </select>
-                            <button type="submit" class="w-full rounded-xl bg-[#F47F16] hover:bg-orange-600 py-2.5 text-sm font-bold text-white transition">Generate 6-Digit Pairing Code</button>
+                            <button type="submit" class="w-full rounded-xl bg-[#F47F16] hover:bg-orange-600 py-2.5 text-sm font-bold text-white shadow-sm transition">+ Add Phone &amp; Generate Code</button>
                         </form>
 
-                        <div class="mt-6 p-4 rounded-xl bg-sky-500/10 border border-sky-500/20 text-xs space-y-1.5">
-                            <p class="font-bold text-[#0288D1] dark:text-[#29B6F6]">How to Pair Your Android Phone</p>
-                            <p class="text-slate-600 dark:text-slate-300">1. Open <strong>Oasis Calls</strong> on Android &rarr; <strong>Settings</strong>.</p>
-                            <p class="text-slate-600 dark:text-slate-300">2. Paste Server URL: <code class="font-mono break-all"><?= htmlspecialchars($portalBaseUrl) ?>/</code></p>
-                            <p class="text-slate-600 dark:text-slate-300">3. Enter the 6-digit code and tap <strong>Pair Device</strong>.</p>
+                        <div class="mt-5 p-4 rounded-xl bg-sky-500/10 border border-sky-500/20 text-xs space-y-2">
+                            <p class="font-bold text-[#0288D1] dark:text-[#29B6F6]">2 Ways to Connect Multiple Phones</p>
+                            <p class="text-slate-600 dark:text-slate-300"><strong>Option 1 (Recommended):</strong> Create a labeled slot above for each staff phone and enter its 6-digit code in the Android app.</p>
+                            <p class="text-slate-600 dark:text-slate-300"><strong>Option 2 (Quick Pair):</strong> Enter your main code (<span class="font-mono font-bold text-[#F47F16]"><?= htmlspecialchars($primaryPairingCode) ?></span>) on another Android phone — Oasis Calls automatically adds it as a new device on your account (up to <?= (int) $activePlan['max_agents'] ?> phones) without overwriting existing phones.</p>
+                            <p class="text-slate-500 dark:text-slate-400 pt-1">Server URL: <code class="font-mono break-all"><?= htmlspecialchars($portalBaseUrl) ?>/</code></p>
                         </div>
                     </div>
 
                     <div class="lg:col-span-2 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                        <h3 class="text-base font-bold mb-4">Registered Agents &amp; Device Sync Health</h3>
+                        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+                            <div>
+                                <h3 class="text-base font-bold">Connected Phones &amp; SIM Devices</h3>
+                                <p class="text-xs text-slate-500"><?= $pairedDevicesCount ?> paired phone(s) actively syncing to this account</p>
+                            </div>
+                        </div>
                         <div class="overflow-x-auto">
                             <table class="w-full text-left border-collapse text-sm">
                                 <thead>
                                     <tr class="border-b border-slate-200 dark:border-slate-800 text-xs uppercase text-slate-400">
-                                        <th class="py-3 px-2">Agent</th>
+                                        <th class="py-3 px-2">Phone / Agent</th>
                                         <th class="py-3 px-2">Pairing Code</th>
                                         <th class="py-3 px-2">Android Device</th>
                                         <th class="py-3 px-2">SIM Policy</th>
-                                        <th class="py-3 px-2">Synced Calls</th>
+                                        <th class="py-3 px-2">Calls</th>
                                         <th class="py-3 px-2">Last Sync</th>
+                                        <th class="py-3 px-2">Manage</th>
                                     </tr>
                                 </thead>
                                 <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1628,14 +1685,30 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                                             <td class="py-3 px-2 text-xs">
                                                 <?php if (!empty($ag['device_uuid'])): ?>
                                                     <p class="font-bold text-emerald-500"><?= htmlspecialchars($ag['device_model'] ?: 'Android Phone') ?></p>
-                                                    <p class="font-mono text-slate-400"><?= htmlspecialchars(substr($ag['device_uuid'], 0, 16)) ?>…</p>
+                                                    <p class="font-mono text-slate-400"><?= htmlspecialchars(substr($ag['device_uuid'], 0, 14)) ?>…</p>
                                                 <?php else: ?>
                                                     <span class="px-2 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 font-semibold">Waiting to Pair</span>
                                                 <?php endif; ?>
                                             </td>
                                             <td class="py-3 px-2 text-xs font-semibold"><?= htmlspecialchars($ag['tracked_sim_slot']) ?></td>
                                             <td class="py-3 px-2 font-extrabold text-[#29B6F6]"><?= (int) $ag['total_calls_count'] ?></td>
-                                            <td class="py-3 px-2 text-xs text-slate-500"><?= htmlspecialchars($ag['last_sync_at'] ?: 'Never') ?></td>
+                                            <td class="py-3 px-2 text-xs text-slate-500 whitespace-nowrap"><?= htmlspecialchars($ag['last_sync_at'] ?: 'Never') ?></td>
+                                            <td class="py-3 px-2 text-xs">
+                                                <div class="flex items-center gap-1.5">
+                                                    <?php if (!empty($ag['device_uuid'])): ?>
+                                                        <form method="POST" action="/agents/unpair">
+                                                            <input type="hidden" name="agent_id" value="<?= (int) $ag['id'] ?>">
+                                                            <button type="submit" class="px-2 py-1 rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500 hover:text-white font-bold transition">Unpair</button>
+                                                        </form>
+                                                    <?php endif; ?>
+                                                    <?php if (count($agents) > 1): ?>
+                                                        <form method="POST" action="/agents/delete">
+                                                            <input type="hidden" name="agent_id" value="<?= (int) $ag['id'] ?>">
+                                                            <button type="submit" class="px-2 py-1 rounded-lg bg-rose-500/15 text-rose-500 hover:bg-rose-500 hover:text-white font-bold transition">Remove</button>
+                                                        </form>
+                                                    <?php endif; ?>
+                                                </div>
+                                            </td>
                                         </tr>
                                     <?php endforeach; ?>
                                 </tbody>
@@ -1968,6 +2041,9 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                     </div>
                 </div>
 
+            <?php elseif ($activeTab === 'superadmin'): ?>
+                <?php renderOasisSuperAdminTab($engine, $currentUser, $plans); ?>
+
             <?php else: ?>
                 <!-- Workspace Settings -->
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1993,14 +2069,12 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
 
                     <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 space-y-4">
                         <h3 class="text-base font-bold">Sync Data Management</h3>
-                        <p class="text-xs text-slate-500">Clear seeded demo call logs so only live calls synced from your paired Android devices appear on the dashboard.</p>
+                        <p class="text-xs text-slate-500">Clear call logs from this workspace if you want to start fresh before syncing from your paired Android phones.</p>
                         <div class="flex flex-wrap gap-3">
                             <form method="POST" action="/data/clear-calls">
                                 <button type="submit" class="px-4 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500 text-rose-500 hover:text-white text-sm font-bold transition">Clear All Call Logs</button>
                             </form>
-                            <form method="POST" action="/data/simulate-sync">
-                                <button type="submit" class="px-4 py-2.5 rounded-xl bg-[#F47F16] hover:bg-orange-600 text-white text-sm font-bold transition">Simulate Test Sync</button>
-                            </form>
+                            <a href="/?tab=agents" class="px-4 py-2.5 rounded-xl bg-[#29B6F6]/15 hover:bg-[#29B6F6] text-[#0288D1] dark:text-[#29B6F6] hover:text-white text-sm font-bold transition">Manage Connected Phones</a>
                         </div>
                     </div>
                 </div>

@@ -39,7 +39,7 @@ function oasisCurrentUser(PDO $pdo): ?array
         return null;
     }
     $stmt = $pdo->prepare("
-        SELECT u.*, t.name AS tenant_name
+        SELECT u.*, t.name AS tenant_name, COALESCE(t.is_active, 1) AS tenant_is_active
         FROM portal_users u
         JOIN tenants t ON t.id = u.tenant_id
         WHERE u.id = ? AND u.is_active = 1
@@ -49,6 +49,11 @@ function oasisCurrentUser(PDO $pdo): ?array
     $user = $stmt->fetch();
     if (!$user) {
         unset($_SESSION['portal_user_id'], $_SESSION['portal_tenant_id']);
+        return null;
+    }
+    if ((int) ($user['tenant_is_active'] ?? 1) !== 1 && (int) ($user['is_super_admin'] ?? 0) !== 1) {
+        unset($_SESSION['portal_user_id'], $_SESSION['portal_tenant_id']);
+        $_SESSION['auth_error'] = 'This organization account has been deactivated by the platform administrator. Please contact support.';
         return null;
     }
     return $user;
@@ -83,7 +88,13 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         $email = strtolower(trim((string) ($_POST['email'] ?? '')));
         $password = (string) ($_POST['password'] ?? '');
 
-        $stmt = $pdo->prepare("SELECT * FROM portal_users WHERE LOWER(email) = ? LIMIT 1");
+        $stmt = $pdo->prepare("
+            SELECT u.*, COALESCE(t.is_active, 1) AS tenant_is_active
+            FROM portal_users u
+            JOIN tenants t ON t.id = u.tenant_id
+            WHERE LOWER(u.email) = ?
+            LIMIT 1
+        ");
         $stmt->execute([$email]);
         $user = $stmt->fetch();
 
@@ -95,6 +106,11 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         }
         if ((int) $user['is_active'] !== 1) {
             $_SESSION['auth_error'] = 'This account has been deactivated by your workspace admin.';
+            header('Location: /login');
+            exit;
+        }
+        if ((int) ($user['tenant_is_active'] ?? 1) !== 1 && (int) ($user['is_super_admin'] ?? 0) !== 1) {
+            $_SESSION['auth_error'] = 'This organization account has been deactivated by the platform administrator. Please contact Oasis Technologies support.';
             header('Location: /login');
             exit;
         }
@@ -210,11 +226,11 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title><?= $isRegister ? 'Create Account' : 'Sign In' ?> — Oasis Technologies Call Intelligence</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=4">
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=4">
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=4">
+    <link rel="shortcut icon" href="/favicon.ico?v=4">
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=4">
     <meta name="theme-color" content="#0F172A">
     <script>
         (function() {
