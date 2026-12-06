@@ -185,6 +185,38 @@ class PortalEngine
         $this->ensureColumn('subscription_invoices', 'currency', "TEXT DEFAULT 'TZS'");
         $this->ensureColumn('subscription_invoices', 'amount_local', 'REAL DEFAULT 0');
 
+        // Daily & Monthly Call Targets (Organization default + Per-Phone / Agent overrides)
+        $this->ensureColumn('tenants', 'daily_calls_target', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('tenants', 'daily_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('tenants', 'monthly_calls_target', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('tenants', 'monthly_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
+
+        $this->ensureColumn('agents', 'daily_calls_target', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('agents', 'daily_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('agents', 'monthly_calls_target', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('agents', 'monthly_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
+
+        // Scheduled Auto Call Redirect / Call Forwarding Rules
+        $this->pdo->exec("
+            CREATE TABLE IF NOT EXISTS call_redirect_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                agent_id INTEGER,
+                label TEXT NOT NULL DEFAULT 'After-Hours Redirect',
+                forward_to_number TEXT NOT NULL,
+                redirect_mode TEXT NOT NULL DEFAULT 'ALL',
+                start_time TEXT NOT NULL DEFAULT '17:00',
+                end_time TEXT NOT NULL DEFAULT '08:00',
+                days_of_week TEXT NOT NULL DEFAULT '1,2,3,4,5',
+                is_enabled INTEGER NOT NULL DEFAULT 1,
+                last_applied_state TEXT,
+                last_applied_at TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_redirect_tenant ON call_redirect_rules(tenant_id, is_enabled);
+        ");
+
         // Dynamic Subscription Plans table (editable from Super Admin)
         $this->pdo->exec("
             CREATE TABLE IF NOT EXISTS subscription_plans (

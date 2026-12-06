@@ -307,8 +307,20 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
 
     if ($method === 'POST' && $uri === '/api/v1/calls/batch-sync') {
         [$status, $body] = $engine->apiBatchSync($agent, $payload);
+        if ($status === 200 && function_exists('oasisBuildAgentConfigPayload')) {
+            $body['agent_config'] = oasisBuildAgentConfigPayload($engine->pdo, $agent);
+        }
         http_response_code($status);
         echo json_encode($body, JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
+    if ($method === 'GET' && $uri === '/api/v1/agent/config') {
+        $cfg = function_exists('oasisBuildAgentConfigPayload')
+            ? oasisBuildAgentConfigPayload($engine->pdo, $agent)
+            : ['targets' => [], 'redirect' => ['should_redirect_now' => false, 'rules' => []]];
+        http_response_code(200);
+        echo json_encode(array_merge(['status' => 'ok', 'agent_id' => (int) $agent['id']], $cfg), JSON_UNESCAPED_SLASHES);
         exit;
     }
 

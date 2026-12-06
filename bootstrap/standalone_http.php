@@ -12,6 +12,7 @@ require_once __DIR__ . '/super_admin.php';
 require_once __DIR__ . '/legal_pages.php';
 require_once __DIR__ . '/ios_dialer.php';
 require_once __DIR__ . '/landing_page.php';
+require_once __DIR__ . '/targets_redirect.php';
 
 use CallsCloudStandalone\PortalEngine;
 
@@ -69,6 +70,7 @@ handleOasisSuperAdminActions($engine, $currentUser, $method, $uri);
 
 $tenantId = (int) $currentUser['tenant_id'];
 handleOasisIosDialerActions($engine, $currentUser, $tenantId, $method, $uri);
+handleOasisTargetsAndRedirectActions($engine, $tenantId, $method, $uri);
 $tenantStmt = $pdo->prepare("SELECT * FROM tenants WHERE id = ? LIMIT 1");
 $tenantStmt->execute([$tenantId]);
 $tenant = $tenantStmt->fetch();
@@ -715,6 +717,15 @@ foreach ($agents as $ag) {
     ];
 }
 $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds']) / 60);
+$targetsSummary = oasisComputeTargetsSummary($tenant, $agents, $allCalls);
+$activeRedirectCount = 0;
+$rtStmt = $pdo->prepare("SELECT * FROM call_redirect_rules WHERE tenant_id = ? AND is_enabled = 1");
+$rtStmt->execute([$tenantId]);
+foreach ($rtStmt->fetchAll() as $rr) {
+    if (oasisIsRedirectRuleActiveNow($rr)) {
+        $activeRedirectCount++;
+    }
+}
 ?>
 <!DOCTYPE html>
 <html lang="en" class="light">
@@ -803,6 +814,7 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
                         ['tab' => 'reports', 'label' => 'Call Reports', 'badge' => count($allCalls), 'icon' => '<path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>'],
                         ['tab' => 'missed', 'label' => 'Missed Calls', 'badge' => $unattendedMissedCount, 'badge_danger' => true, 'icon' => '<path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07"/><line x1="22" y1="2" x2="2" y2="22"/>'],
                         ['tab' => 'agents', 'label' => 'Connected Phones', 'badge' => $pairedDevicesCount, 'icon' => '<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>'],
+                        ['tab' => 'targets', 'label' => 'Targets & Redirect', 'badge' => $activeRedirectCount > 0 ? 'LIVE' : null, 'icon' => '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/>'],
                         ['tab' => 'leads', 'label' => 'Leads & Dialer', 'badge' => count($leads), 'icon' => '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/>'],
                         ['tab' => 'ios_dialer', 'label' => 'iPhone Dialer', 'badge' => null, 'icon' => '<path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/>'],
                         ['tab' => 'billing', 'label' => 'Plan & Billing', 'badge' => null, 'icon' => '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>'],
@@ -890,6 +902,7 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
                         'missed' => 'Missed Calls',
                         'leads' => 'Leads & Dialer',
                         'agents' => 'Connected Phones',
+                        'targets' => 'Targets & Call Redirect',
                         'api' => 'API & Webhooks',
                         'billing' => 'Plan & Billing',
                         'users' => 'Team',
@@ -1083,6 +1096,93 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
                         <p class="text-2xl font-semibold <?= (int) $dashboardMetrics['never_attended'] > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[#202124] dark:text-white' ?> mt-2 tracking-tight"><?= (int) $dashboardMetrics['never_attended'] ?></p>
                         <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1"><?= (int) $dashboardMetrics['not_pickup_by_client'] ?> not picked up</p>
                     </a>
+                </div>
+
+                <!-- 3b. Daily & Monthly Call Targets Progress (Calls + Talk Duration) -->
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+                        <div>
+                            <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Daily &amp; Monthly Targets</h2>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400">Live progress for number of calls and call duration</p>
+                        </div>
+                        <div class="flex items-center gap-3">
+                            <?php if ($activeRedirectCount > 0): ?>
+                                <a href="/?tab=targets" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-xs font-medium">
+                                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                                    Auto-redirect active
+                                </a>
+                            <?php endif; ?>
+                            <a href="/?tab=targets" class="text-xs font-medium text-[#1A73E8] dark:text-[#8AB4F8] hover:underline">
+                                <?= $targetsSummary['has_any_target'] ? 'Edit targets & redirect' : 'Set targets & redirect' ?>
+                            </a>
+                        </div>
+                    </div>
+
+                    <?php if (!$targetsSummary['has_any_target']): ?>
+                        <div class="rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-dashed border-[#DADCE0] dark:border-[#2D333E] p-4 flex flex-wrap items-center justify-between gap-3">
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400">No daily or monthly call targets set yet. Set call count &amp; talk-time goals per day and per month to track team performance live.</p>
+                            <a href="/?tab=targets" class="px-3.5 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-medium transition shrink-0">Configure Targets</a>
+                        </div>
+                    <?php else: ?>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                            <?php
+                            $targetBars = [
+                                [
+                                    'label' => 'Today Calls',
+                                    'actual' => (int) $targetsSummary['today_calls'],
+                                    'target' => (int) $targetsSummary['daily_calls_target'],
+                                    'unit' => 'calls',
+                                    'pct' => (int) $targetsSummary['daily_calls_pct'],
+                                    'color' => 'bg-[#1A73E8]',
+                                ],
+                                [
+                                    'label' => 'Today Duration',
+                                    'actual' => (int) $targetsSummary['today_mins'],
+                                    'target' => (int) $targetsSummary['daily_duration_target_mins'],
+                                    'unit' => 'min',
+                                    'pct' => (int) $targetsSummary['daily_duration_pct'],
+                                    'color' => 'bg-emerald-500',
+                                ],
+                                [
+                                    'label' => 'Month Calls',
+                                    'actual' => (int) $targetsSummary['month_calls'],
+                                    'target' => (int) $targetsSummary['monthly_calls_target'],
+                                    'unit' => 'calls',
+                                    'pct' => (int) $targetsSummary['monthly_calls_pct'],
+                                    'color' => 'bg-[#F47F16]',
+                                ],
+                                [
+                                    'label' => 'Month Duration',
+                                    'actual' => (int) $targetsSummary['month_mins'],
+                                    'target' => (int) $targetsSummary['monthly_duration_target_mins'],
+                                    'unit' => 'min',
+                                    'pct' => (int) $targetsSummary['monthly_duration_pct'],
+                                    'color' => 'bg-indigo-500',
+                                ],
+                            ];
+                            foreach ($targetBars as $tb):
+                                $barColor = $tb['pct'] >= 100 ? 'bg-emerald-500' : $tb['color'];
+                            ?>
+                                <div class="rounded-xl border border-[#E8EAED] dark:border-[#2D333E] p-3.5 space-y-2">
+                                    <div class="flex items-center justify-between text-xs">
+                                        <span class="font-medium text-[#5F6368] dark:text-slate-400"><?= $tb['label'] ?></span>
+                                        <span class="font-semibold <?= $tb['pct'] >= 100 ? 'text-emerald-600 dark:text-emerald-400' : 'text-[#202124] dark:text-white' ?>">
+                                            <?= $tb['target'] > 0 ? ($tb['pct'] . '%') : '—' ?>
+                                        </span>
+                                    </div>
+                                    <div class="text-sm font-semibold text-[#202124] dark:text-white">
+                                        <?= number_format($tb['actual']) ?>
+                                        <span class="text-xs font-normal text-[#5F6368] dark:text-slate-400">
+                                            / <?= $tb['target'] > 0 ? number_format($tb['target']) . ' ' . $tb['unit'] : 'Not set' ?>
+                                        </span>
+                                    </div>
+                                    <div class="w-full h-1.5 rounded-full bg-[#F1F3F4] dark:bg-[#2D333E] overflow-hidden">
+                                        <div class="h-full rounded-full <?= $barColor ?>" style="width: <?= $tb['target'] > 0 ? $tb['pct'] : 0 ?>%;"></div>
+                                    </div>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                    <?php endif; ?>
                 </div>
 
                 <!-- 4. Clean 10-Item Call Summary Grid (Minimalist Google Styling) -->
@@ -1794,6 +1894,9 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
                     </div>
                 </div>
 
+            <?php elseif ($activeTab === 'targets'): ?>
+                <?php renderOasisTargetsAndRedirectTab($pdo, $tenant, $agents, $targetsSummary, $csrfToken); ?>
+
             <?php elseif ($activeTab === 'api'): ?>
                 <!-- External Main Operational System Integration API & Webhooks -->
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -2219,6 +2322,7 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
             <div class="grid grid-cols-2 gap-2.5 text-xs font-bold">
                 <a href="/?tab=leads" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Leads &amp; Dialer CRM</a>
                 <a href="/?tab=agents" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Connected Phones</a>
+                <a href="/?tab=targets" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Targets &amp; Redirect</a>
                 <a href="/?tab=api" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">ERP / Ops API</a>
                 <a href="/?tab=billing" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Subscription Plans</a>
                 <a href="/?tab=users" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Team Users</a>
