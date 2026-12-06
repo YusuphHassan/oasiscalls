@@ -9,6 +9,8 @@ require_once __DIR__ . '/external_api.php';
 require_once __DIR__ . '/portal_auth.php';
 require_once __DIR__ . '/report_export.php';
 require_once __DIR__ . '/super_admin.php';
+require_once __DIR__ . '/legal_pages.php';
+require_once __DIR__ . '/ios_dialer.php';
 
 use CallsCloudStandalone\PortalEngine;
 
@@ -22,6 +24,12 @@ $uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
 // Route all /api/v1/* endpoints cleanly through external_api.php
 if (strpos($uri, '/api/v1/') === 0) {
     handleOasisApiRequest($engine, $method, $uri);
+    exit;
+}
+
+// Public Legal & Google Play Compliance Pages (/privacy-policy, /delete-account)
+if (in_array($uri, ['/privacy-policy', '/delete-account'], true)) {
+    handleOasisLegalRoutes($engine, $method, $uri);
     exit;
 }
 
@@ -50,6 +58,7 @@ $isSuperAdmin = oasisIsSuperAdmin($currentUser);
 handleOasisSuperAdminActions($engine, $currentUser, $method, $uri);
 
 $tenantId = (int) $currentUser['tenant_id'];
+handleOasisIosDialerActions($engine, $currentUser, $tenantId, $method, $uri);
 $tenantStmt = $pdo->prepare("SELECT * FROM tenants WHERE id = ? LIMIT 1");
 $tenantStmt->execute([$tenantId]);
 $tenant = $tenantStmt->fetch();
@@ -645,8 +654,13 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
 <html lang="en" class="light">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title><?= htmlspecialchars($tenant['name']) ?> — Oasis Call Intelligence</title>
+    <link rel="manifest" href="/manifest.json?v=4">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Oasis Calls">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=4">
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=4">
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=4">
@@ -715,6 +729,7 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                 <?php
                 $nav = [
                     ['tab' => 'summary', 'label' => 'Executive Dashboard', 'badge' => null, 'icon' => '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>'],
+                    ['tab' => 'ios_dialer', 'label' => 'iPhone Staff Dialer', 'badge' => 'iOS', 'icon' => '<path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/>'],
                     ['tab' => 'reports', 'label' => 'Call Reports', 'badge' => count($allCalls), 'icon' => '<path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>'],
                     ['tab' => 'missed', 'label' => 'Never Attended', 'badge' => $unattendedMissedCount, 'badge_danger' => true, 'icon' => '<path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07"/><line x1="22" y1="2" x2="2" y2="22"/>'],
                     ['tab' => 'leads', 'label' => 'Leads & Dialer CRM', 'badge' => count($leads), 'icon' => '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/>'],
@@ -792,6 +807,7 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                 <div class="min-w-0">
                     <h1 class="text-base sm:text-lg font-bold text-[#1A1D21] dark:text-white truncate">
                         <?= match ($activeTab) {
+                            'ios_dialer' => 'iPhone Staff Outbound Dialer',
                             'reports' => 'Call Analytics Reports',
                             'missed' => 'Never Attended Recovery Queue',
                             'leads' => 'Leads & Auto-Dialer CRM',
@@ -839,7 +855,18 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
         </header>
 
         <!-- Page Body -->
-        <main class="p-6 max-w-[1440px] w-full mx-auto space-y-6">
+        <main class="p-4 sm:p-6 pb-24 lg:pb-6 max-w-[1440px] w-full mx-auto space-y-6">
+            <!-- Smart iOS Install Banner (auto-shown only in iOS Safari before Add to Home Screen) -->
+            <div id="iosInstallBanner" class="hidden rounded-2xl bg-gradient-to-r from-[#0F172A] to-[#1E3A5F] text-white p-4 shadow-md border border-[#29B6F6]/40 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3 min-w-0">
+                    <img src="/icon-192.png?v=4" alt="Oasis Calls" class="w-11 h-11 rounded-xl shrink-0 shadow">
+                    <div class="min-w-0">
+                        <p class="text-xs font-extrabold text-[#38BDF8]">Install Oasis Calls iPhone App</p>
+                        <p class="text-[11px] text-slate-200 mt-0.5">Tap Safari <strong>Share (&#8593;)</strong> &rarr; <strong>Add to Home Screen</strong> for full-screen iOS app mode.</p>
+                    </div>
+                </div>
+                <button type="button" onclick="dismissIosInstallBanner()" class="px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-bold shrink-0">Got it</button>
+            </div>
             <?php if ($flashStatus): ?>
                 <div class="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-4 py-3 text-emerald-700 dark:text-emerald-300 text-sm font-medium flex items-center justify-between">
                     <span><?= htmlspecialchars($flashStatus) ?></span>
@@ -2041,6 +2068,9 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                     </div>
                 </div>
 
+            <?php elseif ($activeTab === 'ios_dialer'): ?>
+                <?php renderOasisIosDialerTab($currentUser, $leads, $allCalls, $neverAttendedGroups); ?>
+
             <?php elseif ($activeTab === 'superadmin'): ?>
                 <?php renderOasisSuperAdminTab($engine, $currentUser, $plans); ?>
 
@@ -2082,6 +2112,56 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
         </main>
     </div>
 
+    <!-- Native-Style iOS / Mobile Bottom Tab Bar -->
+    <nav class="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#111827]/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+        <div class="grid grid-cols-5 gap-1 text-center text-[10px] font-bold">
+            <a href="/?tab=summary" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'summary' ? 'text-[#0288D1] dark:text-[#29B6F6] bg-sky-500/10' : 'text-slate-500 dark:text-slate-400' ?>">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+                <span>Dashboard</span>
+            </a>
+            <a href="/?tab=ios_dialer" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'ios_dialer' ? 'text-[#F47F16] bg-orange-500/10' : 'text-slate-500 dark:text-slate-400' ?>">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/></svg>
+                <span>Dialer</span>
+            </a>
+            <a href="/?tab=reports" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'reports' ? 'text-[#0288D1] dark:text-[#29B6F6] bg-sky-500/10' : 'text-slate-500 dark:text-slate-400' ?>">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+                <span>Reports</span>
+            </a>
+            <a href="/?tab=missed" class="relative py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'missed' ? 'text-rose-500 bg-rose-500/10' : 'text-slate-500 dark:text-slate-400' ?>">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07"/><line x1="22" y1="2" x2="2" y2="22"/></svg>
+                <?php if ($unattendedMissedCount > 0): ?>
+                    <span class="absolute top-0.5 right-3 px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-extrabold"><?= $unattendedMissedCount ?></span>
+                <?php endif; ?>
+                <span>Missed</span>
+            </a>
+            <button type="button" onclick="toggleMobileMoreSheet()" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 text-slate-500 dark:text-slate-400">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/><circle cx="5" cy="12" r="1.5"/></svg>
+                <span>More</span>
+            </button>
+        </div>
+    </nav>
+
+    <!-- iOS Mobile "More" Action Sheet -->
+    <div id="mobileMoreSheet" class="hidden lg:hidden fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-sm flex items-end" onclick="if(event.target===this) toggleMobileMoreSheet()">
+        <div class="w-full rounded-t-3xl bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-3">
+            <div class="flex items-center justify-between">
+                <p class="text-sm font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($tenant['name']) ?></p>
+                <button type="button" onclick="toggleMobileMoreSheet()" class="px-3 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-bold">Done</button>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5 text-xs font-bold">
+                <a href="/?tab=leads" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Leads &amp; Dialer CRM</a>
+                <a href="/?tab=agents" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Connected Phones</a>
+                <a href="/?tab=api" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">ERP / Ops API</a>
+                <a href="/?tab=billing" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Subscription Plans</a>
+                <a href="/?tab=users" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Team Users</a>
+                <a href="/?tab=settings" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Settings</a>
+                <?php if ($isSuperAdmin): ?>
+                    <a href="/?tab=superadmin" class="col-span-2 p-3 rounded-xl bg-orange-500/15 text-[#F47F16]">Super Admin Control Center</a>
+                <?php endif; ?>
+            </div>
+        </div>
+    </div>
+
     <script>
         function toggleOasisTheme() {
             const html = document.documentElement;
@@ -2096,6 +2176,23 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                 localStorage.setItem('oasis_theme', 'dark');
             }
         }
+        function toggleMobileMoreSheet() {
+            document.getElementById('mobileMoreSheet')?.classList.toggle('hidden');
+        }
+        function dismissIosInstallBanner() {
+            localStorage.setItem('oasis_ios_install_dismissed', '1');
+            document.getElementById('iosInstallBanner')?.classList.add('hidden');
+        }
+        (function initOasisPwa() {
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.register('/sw.js').catch(() => {});
+            }
+            const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+            const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+            if (isIos && !isStandalone && localStorage.getItem('oasis_ios_install_dismissed') !== '1') {
+                document.getElementById('iosInstallBanner')?.classList.remove('hidden');
+            }
+        })();
     </script>
 </body>
 </html>

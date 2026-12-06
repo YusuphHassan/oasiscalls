@@ -224,8 +224,13 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
 <html lang="en" class="light">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title><?= $isRegister ? 'Create Account' : 'Sign In' ?> — Oasis Technologies Call Intelligence</title>
+    <link rel="manifest" href="/manifest.json?v=4">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Oasis Calls">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=4">
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=4">
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=4">
