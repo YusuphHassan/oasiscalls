@@ -261,25 +261,43 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
     <div class="w-full max-w-4xl grid grid-cols-1 md:grid-cols-5 rounded-3xl overflow-hidden shadow-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111827]">
 
         <!-- Brand Left Panel -->
-        <div class="md:col-span-2 bg-gradient-to-br from-[#1A1D21] via-[#172536] to-[#083344] p-8 text-white flex flex-col justify-between">
+        <div class="md:col-span-2 bg-gradient-to-br from-[#061826] via-[#0B2235] to-[#083344] p-8 text-white flex flex-col justify-between">
             <div>
-                <div class="w-16 h-16 rounded-2xl bg-white p-2 shadow-lg mb-5">
-                    <img src="/oasis-logo.png" alt="Oasis Technologies" class="w-full h-full object-contain">
+                <a href="/" class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white mb-6 transition">
+                    &larr; Back to Oasis Calls
+                </a>
+                <div class="flex items-center gap-3 mb-5">
+                    <img src="/favicon.svg?v=4" alt="Oasis Calls" class="w-12 h-12 rounded-2xl shadow-lg">
+                    <div>
+                        <h1 class="text-xl font-extrabold tracking-tight leading-tight">
+                            <span class="text-[#38BDF8]">OASIS</span> CALLS
+                        </h1>
+                        <p class="text-[11px] text-slate-300">by Oasis Technologies</p>
+                    </div>
                 </div>
-                <h1 class="text-2xl font-extrabold tracking-tight">
-                    <span class="text-[#29B6F6]">OASIS</span> CALLS
-                </h1>
-                <p class="text-xs text-slate-300 mt-1">Oasis Technologies Call Analytics, Auto-Dialer &amp; ERP Sync Platform</p>
+                <p class="text-xs text-slate-300 leading-relaxed">Turn every staff Android SIM phone into a live cloud call analytics &amp; missed-call recovery system.</p>
 
-                <ul class="mt-8 space-y-3 text-xs text-slate-200">
-                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#29B6F6]/20 text-[#29B6F6] flex items-center justify-center font-bold">✓</span>Real-time Dual-SIM Android call sync</li>
-                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#F47F16]/20 text-[#F47F16] flex items-center justify-center font-bold">✓</span>All 13 Call Analytics &amp; Never Attended reports</li>
-                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-bold">✓</span>Operational System REST API &amp; Webhooks</li>
-                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#29B6F6]/20 text-[#29B6F6] flex items-center justify-center font-bold">✓</span>Flexible TZS, KES &amp; USD plans</li>
+                <ul class="mt-6 space-y-2.5 text-xs text-slate-200">
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#29B6F6]/20 text-[#38BDF8] flex items-center justify-center font-bold">&#10003;</span>Real-time Dual-SIM Android call sync</li>
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#F47F16]/20 text-[#F47F16] flex items-center justify-center font-bold">&#10003;</span>QR &amp; 6-digit pairing with staff lock</li>
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-bold">&#10003;</span>Never Attended recovery &amp; PDF reports</li>
                 </ul>
+
+                <div class="mt-7">
+                    <a href="https://play.google.com/store/apps/details?id=tz.co.oasistech.callsanalyzer" target="_blank" rel="noopener"
+                       class="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-black/60 hover:bg-black border border-white/20 text-white text-xs font-bold transition">
+                        <svg class="w-4 h-4 shrink-0" viewBox="0 0 512 512" aria-hidden="true">
+                            <path fill="#00D2FF" d="M32.5 28.4C26.7 34.5 23.3 44 23.3 56.3v399.4c0 12.3 3.4 21.8 9.2 27.9l1.5 1.4 223.7-223.7v-5.3L34 27l-1.5 1.4z"/>
+                            <path fill="#00F076" d="M332.3 336l-74.6-74.7v-5.3l74.6-74.7 1.7 1 88.4 50.2c25.2 14.3 25.2 37.8 0 52.1l-88.4 50.2-1.7 1.2z"/>
+                            <path fill="#FF3A44" d="M334 334.8L257.7 258.6 32.5 483.8c8.3 8.8 22 9.9 37.6 1.1L334 334.8z"/>
+                            <path fill="#FFC900" d="M334 182.3L70.1 32.2C54.5 23.4 40.8 24.5 32.5 33.3l225.2 225.3L334 182.3z"/>
+                        </svg>
+                        <span>Get App on Google Play</span>
+                    </a>
+                </div>
             </div>
 
-            <div class="pt-6 border-t border-white/10 text-[11px] text-slate-400">
+            <div class="pt-6 mt-6 border-t border-white/10 text-[11px] text-slate-400">
                 Protected by encrypted password hashing, CSRF tokens &amp; multi-tenant isolation.
             </div>
         </div>
@@ -363,25 +381,19 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
                     <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrf) ?>">
                     <div>
                         <label class="block text-xs font-bold mb-1">Work Email</label>
-                        <input type="email" name="email" required value="<?= htmlspecialchars($oldEmail) ?>" placeholder="admin@oasistech.co.tz" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                        <input type="email" name="email" required value="<?= htmlspecialchars($oldEmail) ?>" placeholder="you@company.co.tz" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
                     </div>
                     <div>
                         <label class="block text-xs font-bold mb-1">Password</label>
                         <input type="password" name="password" required placeholder="••••••••" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
                     </div>
 
-                    <button type="submit" class="w-full rounded-xl bg-gradient-to-r from-[#29B6F6] to-[#0288D1] hover:opacity-95 py-3 text-sm font-extrabold text-white shadow-lg shadow-sky-500/20 transition">
+                    <button type="submit" class="w-full rounded-full bg-[#061826] dark:bg-[#29B6F6] hover:opacity-95 py-3 text-sm font-extrabold text-white dark:text-[#061826] shadow-lg transition">
                         Sign In Securely
                     </button>
                 </form>
 
-                <div class="mt-5 p-3.5 rounded-xl bg-slate-50 dark:bg-[#1A2232] border border-slate-200/80 dark:border-slate-700/80 text-xs">
-                    <p class="font-bold text-[#0288D1] dark:text-[#29B6F6] mb-1">Default Oasis Technologies Admin Account</p>
-                    <p class="text-slate-600 dark:text-slate-300">Email: <code class="font-mono font-bold">admin@oasistech.co.tz</code></p>
-                    <p class="text-slate-600 dark:text-slate-300">Password: <code class="font-mono font-bold">Password@123</code></p>
-                </div>
-
-                <p class="text-xs text-center text-slate-500 dark:text-slate-400 mt-5">
+                <p class="text-xs text-center text-slate-500 dark:text-slate-400 mt-6">
                     New organization? <a href="/register" class="font-bold text-[#F47F16] hover:underline">Create an Account (Sign Up)</a>
                 </p>
             <?php endif; ?>

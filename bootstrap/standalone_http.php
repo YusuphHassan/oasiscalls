@@ -11,6 +11,7 @@ require_once __DIR__ . '/report_export.php';
 require_once __DIR__ . '/super_admin.php';
 require_once __DIR__ . '/legal_pages.php';
 require_once __DIR__ . '/ios_dialer.php';
+require_once __DIR__ . '/landing_page.php';
 
 use CallsCloudStandalone\PortalEngine;
 
@@ -39,9 +40,18 @@ if (in_array($uri, ['/login', '/register', '/logout'], true)) {
     exit;
 }
 
-// Require Authenticated User for all Web Portal routes
+// Public Landing Page (/landing or /home always shows landing; / shows landing to visitors)
 $currentUser = oasisCurrentUser($pdo);
+if (in_array($uri, ['/landing', '/home'], true)) {
+    renderOasisLandingPage($engine, $currentUser);
+    exit;
+}
+
 if (!$currentUser) {
+    if ($method === 'GET' && ($uri === '/' || $uri === '')) {
+        renderOasisLandingPage($engine, null);
+        exit;
+    }
     header('Location: /login');
     exit;
 }
@@ -752,6 +762,7 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
         }
     </script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -832,13 +843,22 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
                     Open client view
                 </a>
             <?php else: ?>
-                <a href="/?tab=agents" class="block rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] p-3 hover:border-[#1A73E8] transition">
+                <div class="rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] p-3">
                     <div class="flex items-center justify-between text-[11px] text-[#5F6368] dark:text-slate-400">
-                        <span>Pairing Code</span>
+                        <a href="/?tab=agents" class="hover:text-[#1A73E8] transition">Pairing Code</a>
                         <span class="text-emerald-600 dark:text-emerald-400 font-medium"><?= $pairedDevicesCount ?>/<?= (int) $activePlan['max_agents'] ?> phones</span>
                     </div>
-                    <div class="font-mono text-base font-semibold tracking-widest text-[#202124] dark:text-white mt-0.5"><?= htmlspecialchars($primaryPairingCode) ?></div>
-                </a>
+                    <div class="flex items-center justify-between gap-2 mt-1">
+                        <a href="/?tab=agents" class="font-mono text-base font-semibold tracking-widest text-[#202124] dark:text-white hover:text-[#1A73E8] transition"><?= htmlspecialchars($primaryPairingCode) ?></a>
+                        <button type="button"
+                                onclick="openOasisPairingQr('<?= htmlspecialchars($primaryPairingCode, ENT_QUOTES) ?>', 'Quick Pair')"
+                                class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-[11px] font-medium hover:bg-[#1A73E8] hover:text-white transition"
+                                title="Show scannable QR code">
+                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"/></svg>
+                            QR
+                        </button>
+                    </div>
+                </div>
             <?php endif; ?>
 
             <div class="flex items-center justify-between gap-2 px-1">
@@ -1119,6 +1139,137 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
                         </a>
                     </div>
                 </div>
+
+                <!-- 4b. Analytics Charts (Clean Google Workspace Style) -->
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                    <div class="lg:col-span-2 rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                        <div class="flex items-center justify-between mb-4">
+                            <div>
+                                <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Hourly Call Activity</h2>
+                                <p class="text-xs text-[#5F6368] dark:text-slate-400">24-hour distribution for <?= htmlspecialchars($activeWindow['label']) ?></p>
+                            </div>
+                            <span class="px-2.5 py-1 rounded-full bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-xs font-medium">
+                                <?= (int) $dashboardMetrics['total_calls'] ?> calls
+                            </span>
+                        </div>
+                        <div class="h-56">
+                            <canvas id="clientHourlyCallsChart"></canvas>
+                        </div>
+                    </div>
+
+                    <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5 flex flex-col justify-between">
+                        <div>
+                            <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Call Outcome Mix</h2>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars($activeWindow['label']) ?> breakdown</p>
+                        </div>
+                        <div class="h-44 my-2 flex items-center justify-center">
+                            <canvas id="clientOutcomeMixChart"></canvas>
+                        </div>
+                        <div class="grid grid-cols-3 gap-2 pt-2 border-t border-[#F1F3F4] dark:border-[#2D333E] text-center text-xs">
+                            <div>
+                                <p class="font-semibold text-emerald-600 dark:text-emerald-400"><?= (int) $dashboardMetrics['incoming'] ?></p>
+                                <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Incoming</p>
+                            </div>
+                            <div>
+                                <p class="font-semibold text-[#F47F16]"><?= (int) $dashboardMetrics['outgoing'] ?></p>
+                                <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Outgoing</p>
+                            </div>
+                            <div>
+                                <p class="font-semibold text-rose-600 dark:text-rose-400"><?= (int) $dashboardMetrics['missed'] + (int) $dashboardMetrics['rejected'] ?></p>
+                                <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Missed</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <script>
+                    (function initClientDashboardCharts() {
+                        if (typeof Chart === 'undefined') return;
+                        const isDark = document.documentElement.classList.contains('dark');
+                        const gridColor = isDark ? 'rgba(148,163,184,0.12)' : 'rgba(95,99,104,0.10)';
+                        const tickColor = isDark ? '#94A3B8' : '#5F6368';
+
+                        const hourlyEl = document.getElementById('clientHourlyCallsChart');
+                        if (hourlyEl) {
+                            const buckets = <?= json_encode(array_values($hourlyBuckets)) ?>;
+                            const labels = Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0') + ':00');
+                            const peak = Math.max(...buckets, 0);
+                            const barColors = buckets.map(v => (v > 0 && v === peak) ? '#F47F16' : '#1A73E8');
+
+                            new Chart(hourlyEl, {
+                                type: 'bar',
+                                data: {
+                                    labels,
+                                    datasets: [{
+                                        label: 'Calls',
+                                        data: buckets,
+                                        backgroundColor: barColors,
+                                        borderRadius: 5,
+                                        maxBarThickness: 22
+                                    }]
+                                },
+                                options: {
+                                    responsive: true,
+                                    maintainAspectRatio: false,
+                                    plugins: {
+                                        legend: { display: false },
+                                        tooltip: {
+                                            backgroundColor: '#202124',
+                                            padding: 10,
+                                            cornerRadius: 8
+                                        }
+                                    },
+                                    scales: {
+                                        x: {
+                                            grid: { display: false },
+                                            ticks: { color: tickColor, maxRotation: 0, autoSkip: true, maxTicksLimit: 12, font: { size: 11 } }
+                                        },
+                                        y: {
+                                            beginAtZero: true,
+                                            grid: { color: gridColor },
+                                            ticks: { precision: 0, color: tickColor, font: { size: 11 } }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+
+                        const mixEl = document.getElementById('clientOutcomeMixChart');
+                        if (mixEl) {
+                            const inc = <?= (int) $dashboardMetrics['incoming'] ?>;
+                            const out = <?= (int) $dashboardMetrics['outgoing'] ?>;
+                            const mis = <?= (int) $dashboardMetrics['missed'] + (int) $dashboardMetrics['rejected'] ?>;
+                            const hasAny = (inc + out + mis) > 0;
+
+                            new Chart(mixEl, {
+                                type: 'doughnut',
+                                data: {
+                                    labels: ['Incoming', 'Outgoing', 'Missed / Rejected'],
+                                    datasets: [{
+                                        data: hasAny ? [inc, out, mis] : [1],
+                                        backgroundColor: hasAny ? ['#10B981', '#F47F16', '#EF4444'] : ['#E8EAED'],
+                                        borderWidth: 0,
+                                        hoverOffset: 4
+                                    }]
+                                },
+                                options: {
+                                    responsive: true,
+                                    maintainAspectRatio: false,
+                                    cutout: '68%',
+                                    plugins: {
+                                        legend: { display: false },
+                                        tooltip: {
+                                            enabled: hasAny,
+                                            backgroundColor: '#202124',
+                                            padding: 10,
+                                            cornerRadius: 8
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    })();
+                </script>
 
                 <!-- 5. Latest Synced Calls (Simple Clean List) -->
                 <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
@@ -1542,11 +1693,30 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
                             <button type="submit" class="w-full rounded-xl bg-[#F47F16] hover:bg-orange-600 py-2.5 text-sm font-bold text-white shadow-sm transition">+ Add Phone &amp; Generate Code</button>
                         </form>
 
-                        <div class="mt-5 p-4 rounded-xl bg-sky-500/10 border border-sky-500/20 text-xs space-y-2">
-                            <p class="font-bold text-[#0288D1] dark:text-[#29B6F6]">2 Ways to Connect Multiple Phones</p>
-                            <p class="text-slate-600 dark:text-slate-300"><strong>Option 1 (Recommended):</strong> Create a labeled slot above for each staff phone and enter its 6-digit code in the Android app.</p>
-                            <p class="text-slate-600 dark:text-slate-300"><strong>Option 2 (Quick Pair):</strong> Enter your main code (<span class="font-mono font-bold text-[#F47F16]"><?= htmlspecialchars($primaryPairingCode) ?></span>) on another Android phone — Oasis Calls automatically adds it as a new device on your account (up to <?= (int) $activePlan['max_agents'] ?> phones) without overwriting existing phones.</p>
-                            <p class="text-slate-500 dark:text-slate-400 pt-1">Server URL: <code class="font-mono break-all"><?= htmlspecialchars($portalBaseUrl) ?>/</code></p>
+                        <div class="mt-5 p-4 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] text-xs space-y-3">
+                            <div class="flex items-center justify-between gap-2">
+                                <div>
+                                    <p class="font-semibold text-[#202124] dark:text-white">Scan QR or Enter Code</p>
+                                    <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Quick pair code: <span class="font-mono font-bold text-[#F47F16]"><?= htmlspecialchars($primaryPairingCode) ?></span></p>
+                                </div>
+                                <button type="button"
+                                        onclick="openOasisPairingQr('<?= htmlspecialchars($primaryPairingCode, ENT_QUOTES) ?>', 'Quick Pair')"
+                                        class="px-2.5 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-[11px] font-medium transition shrink-0">
+                                    Enlarge QR
+                                </button>
+                            </div>
+                            <div class="flex items-center gap-3.5">
+                                <div id="inlinePrimaryQrBox"
+                                     data-code="<?= htmlspecialchars($primaryPairingCode) ?>"
+                                     onclick="openOasisPairingQr('<?= htmlspecialchars($primaryPairingCode, ENT_QUOTES) ?>', 'Quick Pair')"
+                                     class="bg-white p-2 rounded-lg border border-[#E8EAED] shrink-0 cursor-pointer hover:border-[#1A73E8] transition"
+                                     title="Click to enlarge QR code"></div>
+                                <div class="space-y-1.5 text-[11px] text-[#5F6368] dark:text-slate-400 leading-relaxed">
+                                    <p>Open <strong>Oasis Calls</strong> on Android &rarr; <strong>Settings</strong> &rarr; tap <strong>Scan QR / Barcode</strong> (or type the 6-digit code).</p>
+                                    <p>Scanning automatically sets the Server URL and starts syncing immediately.</p>
+                                </div>
+                            </div>
+                            <p class="text-[11px] text-[#5F6368] dark:text-slate-400 pt-1 border-t border-[#E8EAED] dark:border-[#2D333E]">Server URL: <code class="font-mono break-all"><?= htmlspecialchars($portalBaseUrl) ?>/</code></p>
                         </div>
                     </div>
 
@@ -1578,7 +1748,16 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
                                                 <p class="text-xs text-slate-500"><?= htmlspecialchars($ag['phone_number'] ?: '—') ?></p>
                                             </td>
                                             <td class="py-3 px-2">
-                                                <span class="px-3 py-1 rounded-lg bg-orange-500/15 border border-orange-500/30 font-mono font-extrabold text-[#F47F16] tracking-widest"><?= htmlspecialchars($ag['pairing_code']) ?></span>
+                                                <div class="inline-flex items-center gap-1.5">
+                                                    <span class="px-2.5 py-1 rounded-lg bg-orange-500/15 border border-orange-500/30 font-mono font-bold text-[#F47F16] tracking-widest text-xs"><?= htmlspecialchars($ag['pairing_code']) ?></span>
+                                                    <button type="button"
+                                                            onclick="openOasisPairingQr('<?= htmlspecialchars($ag['pairing_code'], ENT_QUOTES) ?>', '<?= htmlspecialchars($ag['name'], ENT_QUOTES) ?>')"
+                                                            class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] hover:bg-[#1A73E8] hover:text-white text-xs font-medium transition"
+                                                            title="Show pairing QR code for <?= htmlspecialchars($ag['name']) ?>">
+                                                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"/></svg>
+                                                        QR
+                                                    </button>
+                                                </div>
                                             </td>
                                             <td class="py-3 px-2 text-xs">
                                                 <?php if (!empty($ag['device_uuid'])): ?>
@@ -2051,7 +2230,86 @@ $totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds'
         </div>
     </div>
 
+    <!-- Clean Pairing QR Code Modal (Scannable by Oasis Calls Android App) -->
+    <div id="oasisPairingQrModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4" onclick="if(event.target===this) closeOasisPairingQr()">
+        <div class="w-full max-w-sm rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] shadow-2xl p-6 text-center space-y-4">
+            <div class="flex items-center justify-between">
+                <div class="text-left">
+                    <h3 class="text-base font-semibold text-[#202124] dark:text-white">Scan to Connect Phone</h3>
+                    <p id="oasisQrSlotLabel" class="text-xs text-[#5F6368] dark:text-slate-400">Primary Device</p>
+                </div>
+                <button type="button" onclick="closeOasisPairingQr()" class="w-8 h-8 rounded-full hover:bg-[#F1F3F4] dark:hover:bg-white/10 text-[#5F6368] dark:text-slate-300 flex items-center justify-center text-lg">&times;</button>
+            </div>
+
+            <div class="flex justify-center py-2">
+                <div id="oasisQrCanvasHolder" class="bg-white p-4 rounded-xl border border-[#E8EAED] shadow-sm inline-block"></div>
+            </div>
+
+            <div class="rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] p-3">
+                <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Or enter 6-digit pairing code manually</p>
+                <p id="oasisQrCodeText" class="font-mono text-2xl font-bold tracking-[0.25em] text-[#F47F16] mt-0.5 select-all">------</p>
+            </div>
+
+            <p class="text-xs text-[#5F6368] dark:text-slate-400 leading-relaxed">
+                In the <strong>Oasis Calls</strong> Android app, open <strong>Settings</strong> and tap <strong>Scan QR / Barcode</strong>. Both the Server URL and Pairing Code are filled automatically.
+            </p>
+        </div>
+    </div>
+
     <script>
+        const OASIS_PORTAL_BASE_URL = <?= json_encode(rtrim($portalBaseUrl, '/') . '/') ?>;
+
+        function buildOasisPairPayload(code) {
+            return 'oasiscalls://pair?url=' + encodeURIComponent(OASIS_PORTAL_BASE_URL) + '&code=' + encodeURIComponent(String(code || '').trim());
+        }
+
+        function openOasisPairingQr(code, label) {
+            const modal = document.getElementById('oasisPairingQrModal');
+            const holder = document.getElementById('oasisQrCanvasHolder');
+            const labelEl = document.getElementById('oasisQrSlotLabel');
+            const codeEl = document.getElementById('oasisQrCodeText');
+            if (!modal || !holder) return;
+
+            if (labelEl) labelEl.textContent = label || 'Connect Android Phone';
+            if (codeEl) codeEl.textContent = String(code || '').trim();
+            holder.innerHTML = '';
+
+            if (typeof QRCode !== 'undefined') {
+                new QRCode(holder, {
+                    text: buildOasisPairPayload(code),
+                    width: 210,
+                    height: 210,
+                    colorDark: '#202124',
+                    colorLight: '#FFFFFF',
+                    correctLevel: QRCode.CorrectLevel.M
+                });
+            } else {
+                holder.innerHTML = '<p class="text-xs text-rose-500 p-4">QR generator unavailable offline — use code ' + String(code || '') + '</p>';
+            }
+
+            modal.classList.remove('hidden');
+        }
+
+        function closeOasisPairingQr() {
+            document.getElementById('oasisPairingQrModal')?.classList.add('hidden');
+        }
+
+        (function initInlinePairingQr() {
+            const box = document.getElementById('inlinePrimaryQrBox');
+            if (!box || typeof QRCode === 'undefined') return;
+            const code = box.getAttribute('data-code') || '';
+            if (!code) return;
+            box.innerHTML = '';
+            new QRCode(box, {
+                text: buildOasisPairPayload(code),
+                width: 88,
+                height: 88,
+                colorDark: '#202124',
+                colorLight: '#FFFFFF',
+                correctLevel: QRCode.CorrectLevel.M
+            });
+        })();
+
         function toggleOasisTheme() {
             const html = document.documentElement;
             const isDark = html.classList.contains('dark');

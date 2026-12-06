@@ -336,6 +336,50 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
             $collectedTzs += $amt;
         }
     }
+
+    // Platform 7-day call activity trend for Super Admin Chart
+    $saDayKeys = [];
+    $saDayLabels = [];
+    $saDayCounts = [];
+    $saDayIndex = [];
+    for ($d = 6; $d >= 0; $d--) {
+        $dayTs = strtotime("-{$d} days");
+        $key = date('Y-m-d', $dayTs);
+        $saDayIndex[$key] = count($saDayKeys);
+        $saDayKeys[] = $key;
+        $saDayLabels[] = date('D d', $dayTs);
+        $saDayCounts[] = 0;
+    }
+    $sevenDaysAgoSec = strtotime('-6 days 00:00:00');
+    $sevenDaysAgoMs = $sevenDaysAgoSec * 1000;
+    $stmtTrend = $pdo->prepare("
+        SELECT call_timestamp
+        FROM call_logs
+        WHERE (call_timestamp > 9999999999 AND call_timestamp >= ?)
+           OR (call_timestamp <= 9999999999 AND call_timestamp >= ?)
+    ");
+    $stmtTrend->execute([$sevenDaysAgoMs, $sevenDaysAgoSec]);
+    foreach ($stmtTrend->fetchAll() as $row) {
+        $rawTs = (int) ($row['call_timestamp'] ?? 0);
+        $sec = $rawTs > 9999999999 ? (int) floor($rawTs / 1000) : $rawTs;
+        $k = date('Y-m-d', $sec);
+        if (isset($saDayIndex[$k])) {
+            $saDayCounts[$saDayIndex[$k]]++;
+        }
+    }
+    $saSevenDayTotal = array_sum($saDayCounts);
+
+    // Plan distribution (all active accounts including owner org so chart always reflects active orgs cleanly)
+    $saPlanAccountCounts = ['starter' => 0, 'growth' => 0, 'enterprise' => 0];
+    foreach ($allTenants as $t) {
+        if ((int) $t['is_active'] === 1) {
+            $pc = strtolower((string) ($t['plan_code'] ?? 'starter'));
+            if (!isset($saPlanAccountCounts[$pc])) {
+                $pc = 'starter';
+            }
+            $saPlanAccountCounts[$pc]++;
+        }
+    }
     ?>
 
     <!-- Copyable Password Reset Confirmation (shown whenever Super Admin resets a password) -->
@@ -384,6 +428,131 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
                     <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1.5"><?= number_format($totalPlatformCalls) ?> total calls synced</p>
                 </div>
             </div>
+
+            <!-- Platform Charts Row (Clean Google Workspace Style) -->
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                <div class="lg:col-span-2 rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <div class="flex items-center justify-between mb-4">
+                        <div>
+                            <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Platform Synced Calls</h2>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400">Last 7 days across all client organizations</p>
+                        </div>
+                        <span class="px-2.5 py-1 rounded-full bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-xs font-medium">
+                            <?= number_format($saSevenDayTotal) ?> calls
+                        </span>
+                    </div>
+                    <div class="h-56">
+                        <canvas id="saPlatformCallsChart"></canvas>
+                    </div>
+                </div>
+
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5 flex flex-col justify-between">
+                    <div>
+                        <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Accounts by Plan</h2>
+                        <p class="text-xs text-[#5F6368] dark:text-slate-400">Active organizations distribution</p>
+                    </div>
+                    <div class="h-44 my-2 flex items-center justify-center">
+                        <canvas id="saPlanMixChart"></canvas>
+                    </div>
+                    <div class="grid grid-cols-3 gap-2 pt-2 border-t border-[#F1F3F4] dark:border-[#2D333E] text-center text-xs">
+                        <div>
+                            <p class="font-semibold text-[#1A73E8]"><?= (int) $saPlanAccountCounts['starter'] ?></p>
+                            <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Starter</p>
+                        </div>
+                        <div>
+                            <p class="font-semibold text-[#F47F16]"><?= (int) $saPlanAccountCounts['growth'] ?></p>
+                            <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Growth</p>
+                        </div>
+                        <div>
+                            <p class="font-semibold text-emerald-600 dark:text-emerald-400"><?= (int) $saPlanAccountCounts['enterprise'] ?></p>
+                            <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Enterprise</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <script>
+                (function initSuperAdminCharts() {
+                    if (typeof Chart === 'undefined') return;
+                    const isDark = document.documentElement.classList.contains('dark');
+                    const gridColor = isDark ? 'rgba(148,163,184,0.12)' : 'rgba(95,99,104,0.10)';
+                    const tickColor = isDark ? '#94A3B8' : '#5F6368';
+
+                    const callsCanvas = document.getElementById('saPlatformCallsChart');
+                    if (callsCanvas) {
+                        const labels = <?= json_encode($saDayLabels) ?>;
+                        const data = <?= json_encode($saDayCounts) ?>;
+                        const maxVal = Math.max(...data, 0);
+                        const colors = data.map(v => (v > 0 && v === maxVal) ? '#F47F16' : '#1A73E8');
+
+                        new Chart(callsCanvas, {
+                            type: 'bar',
+                            data: {
+                                labels,
+                                datasets: [{
+                                    label: 'Synced Calls',
+                                    data,
+                                    backgroundColor: colors,
+                                    borderRadius: 6,
+                                    maxBarThickness: 36,
+                                }]
+                            },
+                            options: {
+                                responsive: true,
+                                maintainAspectRatio: false,
+                                plugins: {
+                                    legend: { display: false },
+                                    tooltip: {
+                                        backgroundColor: '#202124',
+                                        padding: 10,
+                                        cornerRadius: 8,
+                                    }
+                                },
+                                scales: {
+                                    x: { grid: { display: false }, ticks: { color: tickColor, font: { size: 11 } } },
+                                    y: { beginAtZero: true, grid: { color: gridColor }, ticks: { precision: 0, color: tickColor, font: { size: 11 } } }
+                                }
+                            }
+                        });
+                    }
+
+                    const planCanvas = document.getElementById('saPlanMixChart');
+                    if (planCanvas) {
+                        const planData = [
+                            <?= (int) $saPlanAccountCounts['starter'] ?>,
+                            <?= (int) $saPlanAccountCounts['growth'] ?>,
+                            <?= (int) $saPlanAccountCounts['enterprise'] ?>
+                        ];
+                        const hasAny = planData.some(v => v > 0);
+                        new Chart(planCanvas, {
+                            type: 'doughnut',
+                            data: {
+                                labels: ['Starter', 'Growth', 'Enterprise'],
+                                datasets: [{
+                                    data: hasAny ? planData : [1],
+                                    backgroundColor: hasAny ? ['#1A73E8', '#F47F16', '#10B981'] : ['#E8EAED'],
+                                    borderWidth: 0,
+                                    hoverOffset: 4
+                                }]
+                            },
+                            options: {
+                                responsive: true,
+                                maintainAspectRatio: false,
+                                cutout: '68%',
+                                plugins: {
+                                    legend: { display: false },
+                                    tooltip: {
+                                        enabled: hasAny,
+                                        backgroundColor: '#202124',
+                                        padding: 10,
+                                        cornerRadius: 8
+                                    }
+                                }
+                            }
+                        });
+                    }
+                })();
+            </script>
 
             <!-- Revenue by Plan (Simple 3-Column Strip) -->
             <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
