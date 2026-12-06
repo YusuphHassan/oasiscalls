@@ -231,16 +231,11 @@ class PortalEngine
             $count = (int) $this->pdo->query("SELECT COUNT(*) FROM tenants")->fetchColumn();
             if ($count === 0) {
                 $this->pdo->prepare("INSERT INTO tenants (name, slug, plan_code, billing_cycle, currency, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-                    ->execute(['Oasis Technologies', 'oasis-technologies', 'growth', 'monthly', 'TZS', $now, $now]);
+                    ->execute(['Oasis Technologies', 'oasis-technologies', 'enterprise', 'monthly', 'TZS', $now, $now]);
                 $tenantId = (int) $this->pdo->lastInsertId();
 
                 $this->pdo->prepare("INSERT INTO agents (tenant_id, name, phone_number, pairing_code, tracked_sim_slot, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-                    ->execute([$tenantId, 'Primary Field Agent', '+255 712 345 678', '123456', 'BOTH', $now, $now]);
-                $agentId = (int) $this->pdo->lastInsertId();
-
-                $stmtLead = $this->pdo->prepare("INSERT INTO leads (tenant_id, agent_id, name, phone_number, normalized_phone, stage, assigned_campaign, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                $stmtLead->execute([$tenantId, $agentId, 'Grace Mwangi', '0712 345 678', '712345678', 'NEW', 'Q4 Enterprise SaaS', 'Requested live demo of multi-SIM call analytics', $now, $now]);
-                $stmtLead->execute([$tenantId, $agentId, 'David Ochieng', '0722 987 654', '722987654', 'FOLLOW_UP', 'Q4 Enterprise SaaS', 'Follow up on 10-agent team onboarding', $now, $now]);
+                    ->execute([$tenantId, 'Primary Device', null, '123456', 'BOTH', $now, $now]);
             }
 
             $tenantId = (int) $this->pdo->query("SELECT id FROM tenants LIMIT 1")->fetchColumn();
@@ -296,15 +291,45 @@ class PortalEngine
                 ]);
             }
 
-            // Seed initial subscription invoice if none exists
-            $invCount = (int) $this->pdo->query("SELECT COUNT(*) FROM subscription_invoices")->fetchColumn();
-            if ($invCount === 0 && $tenantId > 0) {
-                $this->pdo->prepare("
-                    INSERT INTO subscription_invoices (tenant_id, invoice_number, plan_code, billing_cycle, amount_usd, currency, amount_local, status, issued_at)
-                    VALUES (?, ?, ?, ?, ?, 'TZS', ?, 'PAID', ?)
-                ")->execute([$tenantId, 'INV-' . date('Ym') . '-001', 'growth', 'monthly', 29.00, 75000.00, $now]);
-            }
+            // Surgical cleanup: remove ONLY hardcoded seeded demo rows without ever touching live client data
+            $this->purgeDemoDataOnly();
         }
+    }
+
+    /**
+     * Safely deletes ONLY known hardcoded demo leads, simulated test-sync calls, and the seeded demo invoice.
+     * Never modifies or disturbs real client organizations, real users, paired phones, or real synced calls.
+     */
+    private function purgeDemoDataOnly(): void
+    {
+        // 1. Remove seeded demo leads (Grace Mwangi / David Ochieng in Q4 Enterprise SaaS)
+        $this->pdo->exec("
+            DELETE FROM leads
+            WHERE assigned_campaign = 'Q4 Enterprise SaaS'
+              AND name IN ('Grace Mwangi', 'David Ochieng')
+        ");
+
+        // 2. Remove simulated test-sync call logs created by the old Test Live Sync button
+        $this->pdo->exec("
+            DELETE FROM call_notes
+            WHERE call_log_id IN (
+                SELECT id FROM call_logs
+                WHERE note IN ('Verified live cloud sync & ERP webhook', 'Missed inbound inquiry — needs callback')
+            )
+        ");
+        $this->pdo->exec("
+            DELETE FROM call_logs
+            WHERE note IN ('Verified live cloud sync & ERP webhook', 'Missed inbound inquiry — needs callback')
+        ");
+
+        // 3. Remove the seeded demo invoice on the default internal Oasis Technologies tenant
+        $this->pdo->exec("
+            DELETE FROM subscription_invoices
+            WHERE invoice_number LIKE 'INV-%-001'
+              AND amount_usd = 29.0
+              AND amount_local = 75000.0
+              AND tenant_id IN (SELECT id FROM tenants WHERE slug = 'oasis-technologies')
+        ");
     }
 
     private function ensureColumn(string $table, string $column, string $definition): void

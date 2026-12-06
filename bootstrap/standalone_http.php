@@ -470,7 +470,12 @@ ob_start(function (string $html) use ($csrfToken): string {
     return (string) preg_replace('/(<form\b[^>]*method=["\']POST["\'][^>]*>)/i', '$1' . $hidden, $html);
 });
 
-$activeTab = $_GET['tab'] ?? 'summary';
+$activeTab = $_GET['tab'] ?? ($isSuperAdmin ? 'sa_overview' : 'summary');
+if ($activeTab === 'superadmin') {
+    $activeTab = 'sa_overview';
+}
+$isInSuperAdminMode = $isSuperAdmin && oasisIsSuperAdminTab($activeTab);
+
 $reportFilter = $_GET['filter'] ?? 'all';
 $rawRangeParam = trim((string) ($_GET['range'] ?? ''));
 $dateFromParam = trim((string) ($_GET['date_from'] ?? ''));
@@ -649,13 +654,64 @@ $reportExportQuery = oasisBuildQuery([
 
 $unattendedMissedCount = count($neverAttendedCalls);
 $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_uuid'])));
+
+// Compute human-readable phone sync health status for each connected phone
+$phoneSyncCards = [];
+$agentMetricsMap = [];
+foreach ($dashboardAgentLeaderboard as $am) {
+    $agentMetricsMap[(int) $am['id']] = $am;
+}
+$nowUtcTs = time();
+foreach ($agents as $ag) {
+    $aid = (int) $ag['id'];
+    $hasDevice = !empty($ag['device_uuid']);
+    $lastSyncRaw = trim((string) ($ag['last_sync_at'] ?? ''));
+    $lastSyncTs = $lastSyncRaw !== '' ? strtotime($lastSyncRaw . ' UTC') : false;
+    $diffSec = ($lastSyncTs !== false) ? max(0, $nowUtcTs - $lastSyncTs) : null;
+
+    if (!$hasDevice) {
+        $syncState = 'unpaired';
+        $syncLabel = 'Waiting to pair • Code ' . ($ag['pairing_code'] ?? '');
+    } elseif ($diffSec === null) {
+        $syncState = 'idle';
+        $syncLabel = 'Paired • No sync yet';
+    } elseif ($diffSec < 120) {
+        $syncState = 'live';
+        $syncLabel = 'Synced just now';
+    } elseif ($diffSec < 3600) {
+        $syncState = 'live';
+        $syncLabel = 'Synced ' . (int) floor($diffSec / 60) . 'm ago';
+    } elseif ($diffSec < 86400) {
+        $syncState = 'idle';
+        $syncLabel = 'Synced ' . (int) floor($diffSec / 3600) . 'h ago';
+    } else {
+        $syncState = 'idle';
+        $syncLabel = 'Last sync ' . (int) floor($diffSec / 86400) . 'd ago';
+    }
+
+    $am = $agentMetricsMap[$aid] ?? ['total_calls' => 0, 'connected' => 0, 'talk_seconds' => 0, 'missed' => 0];
+    $phoneSyncCards[] = [
+        'id' => $aid,
+        'name' => (string) ($ag['name'] ?: 'Phone'),
+        'device_model' => (string) ($ag['device_model'] ?: 'Android Phone'),
+        'sim_slot' => (string) ($ag['tracked_sim_slot'] ?: 'BOTH'),
+        'pairing_code' => (string) ($ag['pairing_code'] ?? ''),
+        'sync_state' => $syncState,
+        'sync_label' => $syncLabel,
+        'period_calls' => (int) $am['total_calls'],
+        'period_connected' => (int) $am['connected'],
+        'period_missed' => (int) $am['missed'],
+        'period_talk_seconds' => (int) $am['talk_seconds'],
+    ];
+}
+$totalTalkMinutes = (int) round(((int) $dashboardMetrics['call_duration_seconds']) / 60);
 ?>
 <!DOCTYPE html>
 <html lang="en" class="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title><?= htmlspecialchars($tenant['name']) ?> — Oasis Call Intelligence</title>
+    <title><?= $isInSuperAdminMode ? 'Super Admin — Oasis Calls' : (htmlspecialchars($tenant['name']) . ' — Oasis Calls') ?></title>
     <link rel="manifest" href="/manifest.json?v=4">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
@@ -666,7 +722,7 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=4">
     <link rel="shortcut icon" href="/favicon.ico?v=4">
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=4">
-    <meta name="theme-color" content="#0F172A">
+    <meta name="theme-color" content="#FFFFFF">
     <script>
         (function() {
             const saved = localStorage.getItem('oasis_theme');
@@ -685,10 +741,10 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                 extend: {
                     colors: {
                         oasis: {
-                            sky: '#29B6F6',
-                            skyDark: '#0288D1',
+                            sky: '#1A73E8',
+                            skyDark: '#1557B0',
                             orange: '#F47F16',
-                            charcoal: '#1A1D21'
+                            charcoal: '#202124'
                         }
                     }
                 }
@@ -698,72 +754,69 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
-        body { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif; }
-        .glass-card { transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease; }
-        .glass-card:hover { transform: translateY(-1px); }
+        body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+        .clean-tile { transition: border-color 0.15s ease, background-color 0.15s ease; }
     </style>
 </head>
-<body class="min-h-screen bg-[#F4F7FB] dark:bg-[#0B0F17] text-[#1A1D21] dark:text-slate-100 flex transition-colors duration-200">
+<body class="min-h-screen bg-[#F8F9FA] dark:bg-[#13161B] text-[#202124] dark:text-slate-100 flex transition-colors duration-150">
 
-    <!-- Modern Full Sidebar -->
-    <aside class="w-64 bg-white dark:bg-[#111827] border-r border-slate-200/80 dark:border-slate-800/90 hidden lg:flex flex-col justify-between shrink-0 sticky top-0 h-screen">
+    <!-- Google-Clean Minimalist Sidebar (Completely Separated for Super Admin vs Client User) -->
+    <aside class="w-60 bg-white dark:bg-[#1B1F27] border-r border-[#E8EAED] dark:border-[#2D333E] hidden lg:flex flex-col justify-between shrink-0 sticky top-0 h-screen">
         <div>
-            <!-- Brand Lockup -->
-            <a href="/?tab=summary" class="h-18 px-5 py-4 border-b border-slate-200/70 dark:border-slate-800 flex items-center gap-3">
-                <div class="w-10 h-10 rounded-xl bg-white p-1.5 border border-sky-200 dark:border-sky-500/30 shadow-sm shrink-0">
-                    <img src="/oasis-logo.png" alt="Oasis Technologies" class="w-full h-full object-contain">
-                </div>
+            <!-- Clean Brand Header -->
+            <a href="<?= $isInSuperAdminMode ? '/?tab=sa_overview' : '/?tab=summary' ?>" class="h-16 px-5 border-b border-[#E8EAED] dark:border-[#2D333E] flex items-center gap-3">
+                <img src="/favicon.svg?v=4" alt="Oasis Calls" class="w-8 h-8 rounded-lg shrink-0">
                 <div class="min-w-0">
-                    <div class="text-base font-extrabold tracking-tight leading-tight flex items-center gap-1">
-                        <span class="text-[#29B6F6]">OASIS</span>
-                        <span class="text-[#1A1D21] dark:text-white">CALLS</span>
-                    </div>
-                    <p class="text-[11px] text-slate-500 dark:text-slate-400 truncate"><?= htmlspecialchars($tenant['name']) ?></p>
+                    <div class="text-sm font-semibold tracking-tight text-[#202124] dark:text-white leading-tight">Oasis Calls</div>
+                    <p class="text-[11px] text-[#5F6368] dark:text-slate-400 truncate">
+                        <?= $isInSuperAdminMode ? 'Platform Super Admin' : htmlspecialchars($tenant['name']) ?>
+                    </p>
                 </div>
             </a>
 
-            <!-- Navigation Links -->
-            <nav class="p-3 space-y-1">
+            <!-- Role-Specific Navigation -->
+            <nav class="p-3 space-y-0.5">
                 <?php
-                $nav = [
-                    ['tab' => 'summary', 'label' => 'Executive Dashboard', 'badge' => null, 'icon' => '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>'],
-                    ['tab' => 'ios_dialer', 'label' => 'iPhone Staff Dialer', 'badge' => 'iOS', 'icon' => '<path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/>'],
-                    ['tab' => 'reports', 'label' => 'Call Reports', 'badge' => count($allCalls), 'icon' => '<path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>'],
-                    ['tab' => 'missed', 'label' => 'Never Attended', 'badge' => $unattendedMissedCount, 'badge_danger' => true, 'icon' => '<path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07"/><line x1="22" y1="2" x2="2" y2="22"/>'],
-                    ['tab' => 'leads', 'label' => 'Leads & Dialer CRM', 'badge' => count($leads), 'icon' => '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/>'],
-                    ['tab' => 'agents', 'label' => 'Agents & SIM Devices', 'badge' => count($agents), 'icon' => '<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>'],
-                    ['tab' => 'api', 'label' => 'ERP / Ops System API', 'badge' => 'REST', 'icon' => '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>'],
-                    ['tab' => 'billing', 'label' => 'Subscription Plans', 'badge' => strtoupper($activePlan['name']), 'icon' => '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>'],
-                    ['tab' => 'users', 'label' => 'Team Users & Auth', 'badge' => count($portalUsers), 'icon' => '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>'],
-                    ['tab' => 'settings', 'label' => 'Settings', 'badge' => null, 'icon' => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>'],
-                ];
-                if ($isSuperAdmin) {
-                    $nav[] = [
-                        'tab' => 'superadmin',
-                        'label' => 'Super Admin',
-                        'badge' => 'OWNER',
-                        'icon' => '<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>',
+                if ($isInSuperAdminMode) {
+                    $nav = [
+                        ['tab' => 'sa_overview', 'label' => 'Overview & Revenue', 'badge' => null, 'icon' => '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>'],
+                        ['tab' => 'sa_accounts', 'label' => 'Client Accounts', 'badge' => null, 'icon' => '<path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/>'],
+                        ['tab' => 'sa_users', 'label' => 'Users & Passwords', 'badge' => null, 'icon' => '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/>'],
+                        ['tab' => 'sa_plans', 'label' => 'Plans & Pricing', 'badge' => null, 'icon' => '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>'],
+                    ];
+                } else {
+                    $nav = [
+                        ['tab' => 'summary', 'label' => 'Overview', 'badge' => null, 'icon' => '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>'],
+                        ['tab' => 'reports', 'label' => 'Call Reports', 'badge' => count($allCalls), 'icon' => '<path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>'],
+                        ['tab' => 'missed', 'label' => 'Missed Calls', 'badge' => $unattendedMissedCount, 'badge_danger' => true, 'icon' => '<path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07"/><line x1="22" y1="2" x2="2" y2="22"/>'],
+                        ['tab' => 'agents', 'label' => 'Connected Phones', 'badge' => $pairedDevicesCount, 'icon' => '<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>'],
+                        ['tab' => 'leads', 'label' => 'Leads & Dialer', 'badge' => count($leads), 'icon' => '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/>'],
+                        ['tab' => 'ios_dialer', 'label' => 'iPhone Dialer', 'badge' => null, 'icon' => '<path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/>'],
+                        ['tab' => 'billing', 'label' => 'Plan & Billing', 'badge' => null, 'icon' => '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>'],
+                        ['tab' => 'users', 'label' => 'Team', 'badge' => count($portalUsers), 'icon' => '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>'],
+                        ['tab' => 'api', 'label' => 'API & Webhooks', 'badge' => null, 'icon' => '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>'],
+                        ['tab' => 'settings', 'label' => 'Settings', 'badge' => null, 'icon' => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>'],
                     ];
                 }
                 foreach ($nav as $item):
                     $isActive = $activeTab === $item['tab'];
                 ?>
                     <a href="/?tab=<?= $item['tab'] ?>"
-                       class="flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-semibold transition <?= $isActive
-                           ? 'bg-gradient-to-r from-[#29B6F6]/15 to-[#F47F16]/10 text-[#0288D1] dark:text-[#29B6F6] border border-[#29B6F6]/30'
-                           : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white' ?>">
+                       class="flex items-center justify-between px-3.5 py-2.5 rounded-full text-[13px] font-medium transition <?= $isActive
+                           ? 'bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8]'
+                           : 'text-[#3C4043] dark:text-slate-300 hover:bg-[#F1F3F4] dark:hover:bg-white/5' ?>">
                         <span class="flex items-center gap-3 min-w-0">
-                            <svg class="w-4 h-4 shrink-0 <?= $isActive ? 'text-[#F47F16]' : 'text-slate-400' ?>" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                            <svg class="w-4 h-4 shrink-0 <?= $isActive ? 'text-[#1967D2] dark:text-[#8AB4F8]' : 'text-[#5F6368] dark:text-slate-400' ?>" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24">
                                 <?= $item['icon'] ?>
                             </svg>
                             <span class="truncate"><?= $item['label'] ?></span>
                         </span>
                         <?php if ($item['badge'] !== null && $item['badge'] !== 0): ?>
-                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold <?= !empty($item['badge_danger'])
-                                ? 'bg-rose-500 text-white'
-                                : ($isActive ? 'bg-[#29B6F6] text-white' : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300') ?>">
+                            <span class="text-[11px] font-medium <?= !empty($item['badge_danger'])
+                                ? 'px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px]'
+                                : 'text-[#5F6368] dark:text-slate-400' ?>">
                                 <?= htmlspecialchars((string) $item['badge']) ?>
                             </span>
                         <?php endif; ?>
@@ -772,27 +825,29 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
             </nav>
         </div>
 
-        <!-- Bottom Signed-In User & Pairing Card -->
-        <div class="p-4 border-t border-slate-200/70 dark:border-slate-800 space-y-3">
-            <div class="rounded-xl bg-gradient-to-br from-[#1A1D21] to-[#262E3B] p-3.5 text-white">
-                <div class="flex items-center justify-between text-[11px] text-slate-300 mb-1">
-                    <span>Android Pairing Code</span>
-                    <span class="flex items-center gap-1 text-emerald-400 font-semibold"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span><?= $pairedDevicesCount ?>/<?= (int) $activePlan['max_agents'] ?></span>
-                </div>
-                <div class="flex items-center justify-between gap-2">
-                    <div class="font-mono text-lg font-extrabold tracking-widest text-[#F47F16]"><?= htmlspecialchars($primaryPairingCode) ?></div>
-                    <a href="/?tab=agents" class="px-2 py-1 rounded-lg bg-[#29B6F6]/20 hover:bg-[#29B6F6] text-[#38BDF8] hover:text-white text-[10px] font-bold transition">+ Add Phone</a>
-                </div>
-                <p class="text-[10px] text-slate-400 mt-1 truncate"><?= htmlspecialchars($portalBaseUrl) ?></p>
-            </div>
+        <!-- Minimal Footer (Role-Aware: No Pairing Clutter on Super Admin!) -->
+        <div class="p-4 border-t border-[#E8EAED] dark:border-[#2D333E] space-y-3">
+            <?php if ($isInSuperAdminMode): ?>
+                <a href="/?tab=summary" class="block text-center px-3 py-2 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] text-xs font-medium text-[#5F6368] dark:text-slate-300 hover:bg-[#F1F3F4] dark:hover:bg-white/5 transition">
+                    Open client view
+                </a>
+            <?php else: ?>
+                <a href="/?tab=agents" class="block rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] p-3 hover:border-[#1A73E8] transition">
+                    <div class="flex items-center justify-between text-[11px] text-[#5F6368] dark:text-slate-400">
+                        <span>Pairing Code</span>
+                        <span class="text-emerald-600 dark:text-emerald-400 font-medium"><?= $pairedDevicesCount ?>/<?= (int) $activePlan['max_agents'] ?> phones</span>
+                    </div>
+                    <div class="font-mono text-base font-semibold tracking-widest text-[#202124] dark:text-white mt-0.5"><?= htmlspecialchars($primaryPairingCode) ?></div>
+                </a>
+            <?php endif; ?>
 
             <div class="flex items-center justify-between gap-2 px-1">
                 <div class="min-w-0">
-                    <p class="text-xs font-bold text-[#1A1D21] dark:text-white truncate"><?= htmlspecialchars($currentUser['name']) ?></p>
-                    <p class="text-[10px] text-slate-500 uppercase font-semibold"><?= htmlspecialchars($currentUser['role']) ?></p>
+                    <p class="text-xs font-medium text-[#202124] dark:text-white truncate"><?= htmlspecialchars($currentUser['name']) ?></p>
+                    <p class="text-[11px] text-[#5F6368] dark:text-slate-400 truncate"><?= $isSuperAdmin ? 'Super Admin' : ucfirst((string) $currentUser['role']) ?></p>
                 </div>
                 <form method="POST" action="/logout">
-                    <button type="submit" class="px-2.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500 text-rose-500 hover:text-white text-[11px] font-bold transition">Sign Out</button>
+                    <button type="submit" class="px-2.5 py-1 rounded-lg text-xs font-medium text-[#5F6368] hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition">Sign out</button>
                 </form>
             </div>
         </div>
@@ -800,62 +855,57 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
 
     <!-- Main Right Column -->
     <div class="flex-1 flex flex-col min-w-0">
-        <!-- Top Header Bar -->
-        <header class="h-16 bg-white/90 dark:bg-[#111827]/90 backdrop-blur border-b border-slate-200/80 dark:border-slate-800 px-6 flex items-center justify-between gap-4 sticky top-0 z-20">
+        <!-- Clean Google-Style Top Bar -->
+        <header class="h-16 bg-white dark:bg-[#1B1F27] border-b border-[#E8EAED] dark:border-[#2D333E] px-5 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
             <div class="flex items-center gap-3 min-w-0">
-                <img src="/oasis-logo.png" alt="Oasis" class="w-8 h-8 object-contain lg:hidden">
-                <div class="min-w-0">
-                    <h1 class="text-base sm:text-lg font-bold text-[#1A1D21] dark:text-white truncate">
-                        <?= match ($activeTab) {
-                            'ios_dialer' => 'iPhone Staff Outbound Dialer',
-                            'reports' => 'Call Analytics Reports',
-                            'missed' => 'Never Attended Recovery Queue',
-                            'leads' => 'Leads & Auto-Dialer CRM',
-                            'agents' => 'Agents & Paired SIM Devices',
-                            'api' => 'Operational System API & Webhooks',
-                            'billing' => 'Subscription Plans & Billing (' . $currency . ')',
-                            'users' => 'Team Users & Portal Security',
-                            'superadmin' => 'Super Admin Control Center',
-                            'settings' => 'Workspace Settings',
-                            default => 'Executive Call Intelligence',
-                        } ?>
-                    </h1>
-                </div>
+                <img src="/favicon.svg?v=4" alt="Oasis Calls" class="w-7 h-7 rounded-lg lg:hidden">
+                <h1 class="text-base sm:text-lg font-semibold text-[#202124] dark:text-white truncate">
+                    <?= match ($activeTab) {
+                        'sa_overview' => 'Overview & Revenue',
+                        'sa_accounts' => 'Client Accounts',
+                        'sa_users' => 'Users & Passwords',
+                        'sa_plans' => 'Plans & Pricing',
+                        'ios_dialer' => 'iPhone Dialer',
+                        'reports' => 'Call Reports',
+                        'missed' => 'Missed Calls',
+                        'leads' => 'Leads & Dialer',
+                        'agents' => 'Connected Phones',
+                        'api' => 'API & Webhooks',
+                        'billing' => 'Plan & Billing',
+                        'users' => 'Team',
+                        'settings' => 'Settings',
+                        default => 'Overview',
+                    } ?>
+                </h1>
             </div>
 
-            <!-- Mobile Nav Select + Quick Actions -->
             <div class="flex items-center gap-2.5">
-                <select onchange="if(this.value) window.location='/?tab='+this.value"
-                        class="lg:hidden rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold px-2.5 py-1.5">
-                    <?php foreach ($nav as $item): ?>
-                        <option value="<?= $item['tab'] ?>" <?= $activeTab === $item['tab'] ? 'selected' : '' ?>><?= $item['label'] ?></option>
-                    <?php endforeach; ?>
-                </select>
-
-                <a href="/?tab=billing" class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#29B6F6]/15 to-[#F47F16]/15 border border-[#29B6F6]/30 text-xs font-bold text-[#0288D1] dark:text-[#29B6F6]">
-                    <span><?= htmlspecialchars($activePlan['name']) ?> Plan</span>
-                </a>
-
-                <a href="/?tab=agents" class="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-[#29B6F6] hover:text-white text-xs font-semibold text-slate-700 dark:text-slate-200 transition">
-                    + Connect Phone (<?= $pairedDevicesCount ?>)
-                </a>
+                <?php if ($isSuperAdmin && !$isInSuperAdminMode): ?>
+                    <a href="/?tab=sa_overview" class="px-3 py-1.5 rounded-lg bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-xs font-medium transition">
+                        &larr; Super Admin
+                    </a>
+                <?php elseif (!$isInSuperAdminMode): ?>
+                    <a href="/?tab=agents" class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] hover:bg-[#F1F3F4] dark:hover:bg-white/5 text-xs font-medium text-[#3C4043] dark:text-slate-200 transition">
+                        + Connect phone
+                    </a>
+                <?php endif; ?>
 
                 <button type="button" onclick="toggleOasisTheme()"
-                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#29B6F6] text-xs font-semibold transition">
+                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] hover:bg-[#F1F3F4] dark:hover:bg-white/5 text-xs font-medium text-[#3C4043] dark:text-slate-200 transition">
                     <svg class="w-4 h-4 text-[#F47F16] hidden dark:block" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/></svg>
-                    <svg class="w-4 h-4 text-[#0288D1] block dark:hidden" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+                    <svg class="w-4 h-4 text-[#5F6368] block dark:hidden" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
                     <span class="hidden sm:inline dark:hidden">Dark</span>
                     <span class="hidden dark:sm:inline">Light</span>
                 </button>
 
                 <form method="POST" action="/logout" class="lg:hidden">
-                    <button type="submit" class="px-2.5 py-1.5 rounded-lg bg-rose-500/15 text-rose-500 text-xs font-bold">Logout</button>
+                    <button type="submit" class="px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-600">Sign out</button>
                 </form>
             </div>
         </header>
 
         <!-- Page Body -->
-        <main class="p-4 sm:p-6 pb-24 lg:pb-6 max-w-[1440px] w-full mx-auto space-y-6">
+        <main class="p-4 sm:p-8 pb-24 lg:pb-10 max-w-[1200px] w-full mx-auto space-y-6">
             <!-- Smart iOS Install Banner (auto-shown only in iOS Safari before Add to Home Screen) -->
             <div id="iosInstallBanner" class="hidden rounded-2xl bg-gradient-to-r from-[#0F172A] to-[#1E3A5F] text-white p-4 shadow-md border border-[#29B6F6]/40 flex items-center justify-between gap-3">
                 <div class="flex items-center gap-3 min-w-0">
@@ -878,7 +928,10 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                 </div>
             <?php endif; ?>
 
-            <?php if ($activeTab === 'summary'): ?>
+            <?php if ($isInSuperAdminMode): ?>
+                <?php renderOasisSuperAdminSection($engine, $currentUser, $plans, $activeTab); ?>
+
+            <?php elseif ($activeTab === 'summary'): ?>
                 <?php
                 $drillParams = [
                     'tab' => 'reports',
@@ -891,15 +944,14 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                 $dashPresets = [
                     'today' => 'Today',
                     'yesterday' => 'Yesterday',
-                    'last_7_days' => 'Last 7 Days',
-                    'this_month' => 'This Month',
-                    'last_30_days' => 'Last 30 Days',
-                    'all' => 'All Time',
+                    'last_7_days' => 'Last 7 days',
+                    'this_month' => 'This month',
+                    'all' => 'All time',
                 ];
                 ?>
 
-                <!-- 0. Top Dashboard Date Filter & Export Controls ("Pale Juu") -->
-                <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-4 shadow-sm space-y-3">
+                <!-- 1. Ultra-Clean Date & Export Bar -->
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-4 space-y-3">
                     <div class="flex flex-wrap items-center justify-between gap-3">
                         <div class="flex flex-wrap items-center gap-1.5">
                             <?php foreach ($dashPresets as $pKey => $pLabel):
@@ -907,270 +959,210 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                                 $isCurrent = ($dateScope === $pKey) || ($pKey === 'last_7_days' && $dateScope === 'last_week');
                             ?>
                                 <a href="<?= htmlspecialchars($pUrl) ?>"
-                                   class="px-3 py-1.5 rounded-xl text-xs font-bold transition <?= $isCurrent
-                                       ? 'bg-[#29B6F6] text-white shadow-sm'
-                                       : 'bg-slate-100 dark:bg-[#1A2232] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700' ?>">
+                                   class="px-3.5 py-1.5 rounded-full text-xs font-medium transition <?= $isCurrent
+                                       ? 'bg-[#E8F0FE] dark:bg-[#1A73E8]/25 text-[#1967D2] dark:text-[#8AB4F8]'
+                                       : 'text-[#5F6368] dark:text-slate-400 hover:bg-[#F1F3F4] dark:hover:bg-white/5' ?>">
                                     <?= $pLabel ?>
                                 </a>
                             <?php endforeach; ?>
-                            <button type="button" onclick="toggleDashCustomDate()"
-                                    class="px-3 py-1.5 rounded-xl text-xs font-bold transition <?= $dateScope === 'custom'
-                                        ? 'bg-[#F47F16] text-white shadow-sm'
-                                        : 'bg-orange-500/10 text-[#F47F16] hover:bg-[#F47F16] hover:text-white' ?>">
-                                Custom Date
-                            </button>
                         </div>
 
-                        <div class="flex flex-wrap items-center gap-2">
+                        <div class="flex items-center gap-2">
                             <a href="/reports/export-pdf?<?= htmlspecialchars($dashboardExportQuery) ?>" target="_blank"
-                               class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#F47F16] hover:bg-orange-600 text-white text-xs font-bold shadow-sm transition">
-                                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                               class="px-3.5 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-medium transition">
                                 Export PDF
                             </a>
                             <a href="/reports/export-csv?<?= htmlspecialchars($dashboardExportQuery) ?>"
-                               class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#1A2232] hover:bg-[#29B6F6] hover:text-white text-slate-700 dark:text-slate-200 text-xs font-bold transition">
-                                Export CSV
+                               class="px-3 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] hover:bg-[#F1F3F4] dark:hover:bg-white/5 text-xs font-medium text-[#3C4043] dark:text-slate-200 transition">
+                                CSV
                             </a>
                         </div>
                     </div>
 
-                    <!-- Always-Visible Custom Date Range & Agent Filter Row -->
-                    <form method="GET" action="/" id="dashCustomDateForm" class="flex flex-wrap items-end gap-3 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+                    <form method="GET" action="/" class="flex flex-wrap items-center gap-2.5 pt-2.5 border-t border-[#F1F3F4] dark:border-[#2D333E] text-xs">
                         <input type="hidden" name="tab" value="summary">
-                        <input type="hidden" name="range" id="dashRangeHidden" value="custom">
-                        <div>
-                            <label class="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">From Date</label>
-                            <input type="date" name="date_from" value="<?= htmlspecialchars($dateFromValue) ?>"
-                                   class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-1.5 text-xs font-semibold">
-                        </div>
-                        <div>
-                            <label class="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">To Date</label>
-                            <input type="date" name="date_to" value="<?= htmlspecialchars($dateToValue) ?>"
-                                   class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-1.5 text-xs font-semibold">
-                        </div>
+                        <input type="hidden" name="range" value="custom">
+                        <span class="text-[#5F6368] dark:text-slate-400 font-medium">Custom range:</span>
+                        <input type="date" name="date_from" value="<?= htmlspecialchars($dateFromValue) ?>"
+                               class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1 text-xs">
+                        <span class="text-[#5F6368]">to</span>
+                        <input type="date" name="date_to" value="<?= htmlspecialchars($dateToValue) ?>"
+                               class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1 text-xs">
                         <?php if (count($agents) > 1): ?>
-                        <div>
-                            <label class="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">Agent / Device</label>
-                            <select name="agent_id" class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-1.5 text-xs font-semibold">
-                                <option value="">All Agents</option>
+                            <select name="agent_id" class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1 text-xs">
+                                <option value="">All phones</option>
                                 <?php foreach ($agents as $ag): ?>
                                     <option value="<?= (int) $ag['id'] ?>" <?= $agentFilterId === (int) $ag['id'] ? 'selected' : '' ?>><?= htmlspecialchars($ag['name']) ?></option>
                                 <?php endforeach; ?>
                             </select>
-                        </div>
                         <?php endif; ?>
-                        <button type="submit" class="px-4 py-1.5 rounded-xl bg-[#29B6F6] hover:bg-[#0288D1] text-white text-xs font-bold shadow-sm transition">Apply Date</button>
-                        <span class="text-xs text-slate-500 dark:text-slate-400 ml-auto">
-                            Showing: <strong class="text-[#1A1D21] dark:text-white"><?= htmlspecialchars($activeWindow['label']) ?></strong> (<?= htmlspecialchars($activeWindow['subtitle']) ?>)
-                        </span>
+                        <button type="submit" class="px-3 py-1 rounded-lg bg-[#202124] dark:bg-white text-white dark:text-[#202124] text-xs font-medium transition">Apply</button>
+                        <span class="text-[#5F6368] dark:text-slate-400 ml-auto hidden sm:inline"><?= htmlspecialchars($activeWindow['subtitle']) ?></span>
                     </form>
                 </div>
 
-                <!-- 1. Executive Call Summary Matrix (Top — Exact 10-Card Layout) + Call Outcome Mix -->
-                <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                    <!-- Left: 10-Card Call Summary Grid -->
-                    <div class="lg:col-span-7 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 shadow-sm">
-                        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
-                            <div>
-                                <h2 class="text-base font-extrabold text-[#1A1D21] dark:text-white">Call Summary</h2>
-                                <p class="text-xs text-slate-500 dark:text-slate-400">
-                                    <?= htmlspecialchars($activeWindow['label']) ?> • <?= htmlspecialchars($activeWindow['subtitle']) ?> • Click any metric to inspect calls
-                                </p>
-                            </div>
-                            <span class="px-2.5 py-1 rounded-lg bg-sky-500/10 text-[#0288D1] dark:text-[#29B6F6] text-xs font-bold">
-                                <?= $dashboardMetrics['connect_rate_percent'] ?>% Connected
-                            </span>
-                        </div>
-
-                        <div class="grid grid-cols-2 gap-3">
-                            <!-- Row 1: Total Calls | Call Duration -->
-                            <a href="<?= htmlspecialchars($drillUrl('all')) ?>" class="glass-card p-4 rounded-2xl bg-[#F8FAFC] dark:bg-[#1A2232] border border-slate-200/70 dark:border-slate-700/60 hover:border-[#29B6F6]">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['total_calls'] ?></div>
-                                <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">Total Calls</div>
-                            </a>
-                            <a href="<?= htmlspecialchars($drillUrl('connected')) ?>" class="glass-card p-4 rounded-2xl bg-[#F8FAFC] dark:bg-[#1A2232] border border-slate-200/70 dark:border-slate-700/60 hover:border-[#29B6F6]">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= htmlspecialchars((string) $dashboardMetrics['call_duration']) ?></div>
-                                <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">Call Duration</div>
-                            </a>
-
-                            <!-- Row 2: Incoming | Incoming Duration -->
-                            <a href="<?= htmlspecialchars($drillUrl('incoming')) ?>" class="glass-card p-4 rounded-2xl bg-emerald-50/75 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/25 hover:border-emerald-500">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['incoming'] ?></div>
-                                <div class="text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-1">&#8601; Incoming</div>
-                            </a>
-                            <a href="<?= htmlspecialchars($drillUrl('incoming')) ?>" class="glass-card p-4 rounded-2xl bg-emerald-50/75 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/25 hover:border-emerald-500">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= htmlspecialchars($dashboardIncomingDur) ?></div>
-                                <div class="text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-1">&#8601; Incoming Duration</div>
-                            </a>
-
-                            <!-- Row 3: Outgoing | Outgoing Duration -->
-                            <a href="<?= htmlspecialchars($drillUrl('outgoing')) ?>" class="glass-card p-4 rounded-2xl bg-orange-50/75 dark:bg-orange-500/10 border border-orange-200/80 dark:border-orange-500/25 hover:border-[#F47F16]">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['outgoing'] ?></div>
-                                <div class="text-xs font-bold text-amber-700 dark:text-[#F47F16] mt-1">&#8598; Outgoing</div>
-                            </a>
-                            <a href="<?= htmlspecialchars($drillUrl('outgoing')) ?>" class="glass-card p-4 rounded-2xl bg-orange-50/75 dark:bg-orange-500/10 border border-orange-200/80 dark:border-orange-500/25 hover:border-[#F47F16]">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= htmlspecialchars($dashboardOutgoingDur) ?></div>
-                                <div class="text-xs font-bold text-amber-700 dark:text-[#F47F16] mt-1">&#8598; Outgoing Duration</div>
-                            </a>
-
-                            <!-- Row 4: Missed | Rejected -->
-                            <a href="<?= htmlspecialchars($drillUrl('missed')) ?>" class="glass-card p-4 rounded-2xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/25 hover:border-rose-500">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['missed'] ?></div>
-                                <div class="text-xs font-bold text-rose-700 dark:text-rose-400 mt-1">Missed</div>
-                            </a>
-                            <a href="<?= htmlspecialchars($drillUrl('rejected')) ?>" class="glass-card p-4 rounded-2xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/25 hover:border-rose-500">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['rejected'] ?></div>
-                                <div class="text-xs font-bold text-rose-700 dark:text-rose-400 mt-1">Rejected</div>
-                            </a>
-
-                            <!-- Row 5: Never Attended | Not Pickup by Client -->
-                            <a href="<?= htmlspecialchars($drillUrl('never_attended')) ?>" class="glass-card p-4 rounded-2xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/25 hover:border-rose-500">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['never_attended'] ?></div>
-                                <div class="text-xs font-bold text-rose-700 dark:text-rose-400 mt-1">Never Attended</div>
-                            </a>
-                            <a href="<?= htmlspecialchars($drillUrl('not_pickup')) ?>" class="glass-card p-4 rounded-2xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/25 hover:border-rose-500">
-                                <div class="text-2xl font-extrabold text-[#1A1D21] dark:text-white leading-tight"><?= (int) $dashboardMetrics['not_pickup_by_client'] ?></div>
-                                <div class="text-xs font-bold text-rose-700 dark:text-rose-400 mt-1">Not Pickup by Client</div>
-                            </a>
-                        </div>
-                    </div>
-
-                    <!-- Right: Selected Period Call Outcome Mix & Productivity KPIs -->
-                    <div class="lg:col-span-5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 shadow-sm flex flex-col justify-between gap-4">
+                <!-- 2. Connected Phones Live Sync Health (Know in 2 Seconds If Phones Are Syncing) -->
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <div class="flex items-center justify-between mb-3.5">
                         <div>
-                            <div class="flex items-center justify-between mb-1">
-                                <h3 class="text-base font-extrabold text-[#1A1D21] dark:text-white">Call Outcome Mix</h3>
-                                <span class="text-xs font-semibold text-slate-400"><?= htmlspecialchars($activeWindow['label']) ?></span>
-                            </div>
-                            <p class="text-xs text-slate-500 dark:text-slate-400 mb-4">Incoming vs Outgoing vs Missed/Rejected</p>
-                            <div class="h-52"><canvas id="callMixChart"></canvas></div>
+                            <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Connected Phones</h2>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= $pairedDevicesCount ?> of <?= count($phoneSyncCards) ?> phone slot<?= count($phoneSyncCards) === 1 ? '' : 's' ?> actively syncing</p>
                         </div>
-
-                        <div class="grid grid-cols-3 gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800 text-center">
-                            <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
-                                <p class="text-lg font-extrabold text-[#0288D1] dark:text-[#29B6F6]"><?= (int) $dashboardMetrics['connected_calls'] ?></p>
-                                <p class="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">Connected</p>
-                            </div>
-                            <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
-                                <p class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $dashboardMetrics['unique_clients'] ?></p>
-                                <p class="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">Unique Clients</p>
-                            </div>
-                            <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
-                                <p class="text-sm font-extrabold text-[#F47F16] mt-0.5"><?= htmlspecialchars((string) $dashboardMetrics['working_hours']) ?></p>
-                                <p class="text-[11px] text-slate-500 dark:text-slate-400 font-semibold mt-0.5">Working Span</p>
-                            </div>
-                        </div>
-
-                        <div class="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-center text-xs">
-                            <div><p class="font-bold text-emerald-500"><?= (int) $dashboardMetrics['incoming'] ?></p><p class="text-slate-400">Inbound</p></div>
-                            <div><p class="font-bold text-[#F47F16]"><?= (int) $dashboardMetrics['outgoing'] ?></p><p class="text-slate-400">Outbound</p></div>
-                            <div><p class="font-bold text-rose-500"><?= (int) ($dashboardMetrics['missed'] + $dashboardMetrics['rejected']) ?></p><p class="text-slate-400">Missed / Rej</p></div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 2. Hourly Activity Chart + Dynamic Agent Leaderboard (updates with selected date!) -->
-                <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                    <div class="lg:col-span-2 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                        <div class="flex items-center justify-between mb-4">
-                            <div>
-                                <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Hourly Call Activity (24h)</h3>
-                                <p class="text-xs text-slate-500 dark:text-slate-400">Filtered for <strong><?= htmlspecialchars($activeWindow['label']) ?></strong> (<?= htmlspecialchars($activeWindow['subtitle']) ?>) • Peak hour in Oasis Orange</p>
-                            </div>
-                        </div>
-                        <div class="h-60"><canvas id="dashboardHourlyChart"></canvas></div>
+                        <a href="/?tab=agents" class="text-xs font-medium text-[#1A73E8] dark:text-[#8AB4F8] hover:underline">Manage phones</a>
                     </div>
 
-                    <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                        <div class="flex items-center justify-between mb-4">
-                            <div>
-                                <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Agent Leaderboard</h3>
-                                <p class="text-[11px] text-slate-400"><?= htmlspecialchars($activeWindow['label']) ?> performance</p>
-                            </div>
-                            <a href="/?tab=agents" class="text-xs font-bold text-[#29B6F6] hover:underline">Manage</a>
-                        </div>
-                        <div class="space-y-3">
-                            <?php foreach ($dashboardAgentLeaderboard as $idx => $ag): ?>
-                                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-[#1A2232] flex items-center justify-between">
-                                    <div class="flex items-center gap-3 min-w-0">
-                                        <div class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-extrabold <?= $idx === 0 ? 'bg-[#F47F16]/20 text-[#F47F16]' : 'bg-[#29B6F6]/20 text-[#0288D1] dark:text-[#29B6F6]' ?>">
-                                            #<?= $idx + 1 ?>
-                                        </div>
-                                        <div class="min-w-0">
-                                            <p class="text-sm font-bold text-[#1A1D21] dark:text-white truncate"><?= htmlspecialchars($ag['name']) ?></p>
-                                            <p class="text-[11px] text-slate-500">
-                                                <?= (int) $ag['connected'] ?> connected • <?= (int) $ag['missed'] ?> missed
-                                            </p>
-                                        </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                        <?php foreach ($phoneSyncCards as $ps):
+                            $dotCls = $ps['sync_state'] === 'live'
+                                ? 'bg-emerald-500'
+                                : ($ps['sync_state'] === 'idle' ? 'bg-amber-400' : 'bg-slate-300 dark:bg-slate-600');
+                            $labelCls = $ps['sync_state'] === 'live'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-[#5F6368] dark:text-slate-400';
+                            $phoneMins = (int) round($ps['period_talk_seconds'] / 60);
+                        ?>
+                            <div class="rounded-xl border border-[#E8EAED] dark:border-[#2D333E] p-3.5 flex items-center justify-between gap-3">
+                                <div class="min-w-0">
+                                    <div class="flex items-center gap-2">
+                                        <span class="w-2 h-2 rounded-full shrink-0 <?= $dotCls ?>"></span>
+                                        <p class="text-sm font-medium text-[#202124] dark:text-white truncate"><?= htmlspecialchars($ps['name']) ?></p>
                                     </div>
-                                    <div class="text-right shrink-0">
-                                        <p class="text-sm font-extrabold text-[#0288D1] dark:text-[#29B6F6]"><?= (int) $ag['total_calls'] ?></p>
-                                        <p class="text-[11px] text-slate-500"><?= htmlspecialchars(PortalEngine::formatDuration((int) $ag['talk_seconds'])) ?></p>
-                                    </div>
+                                    <p class="text-xs mt-1 <?= $labelCls ?>"><?= htmlspecialchars($ps['sync_label']) ?></p>
                                 </div>
-                            <?php endforeach; ?>
-                        </div>
+                                <div class="text-right shrink-0">
+                                    <p class="text-sm font-semibold text-[#202124] dark:text-white"><?= $phoneMins ?> min</p>
+                                    <p class="text-[11px] text-[#5F6368] dark:text-slate-400"><?= (int) $ps['period_calls'] ?> calls</p>
+                                </div>
+                            </div>
+                        <?php endforeach; ?>
                     </div>
                 </div>
 
-                <!-- 3. Synced Call Stream for Selected Date Range -->
-                <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                    <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-                        <div>
-                            <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Synced Call Details — <?= htmlspecialchars($activeWindow['label']) ?></h3>
-                            <p class="text-xs text-slate-500 dark:text-slate-400">
-                                Showing latest <?= min(12, count($dashboardCalls)) ?> of <?= count($dashboardCalls) ?> calls for <?= htmlspecialchars($activeWindow['subtitle']) ?>
-                            </p>
-                        </div>
-                        <div class="flex items-center gap-2">
-                            <a href="<?= htmlspecialchars($drillUrl('all')) ?>" class="px-3 py-1.5 rounded-lg bg-sky-500/10 text-[#0288D1] dark:text-[#29B6F6] hover:bg-[#29B6F6] hover:text-white text-xs font-bold transition">View All <?= count($dashboardCalls) ?> Calls &rarr;</a>
-                            <a href="/reports/export-pdf?<?= htmlspecialchars($dashboardExportQuery) ?>" target="_blank" class="px-3 py-1.5 rounded-lg bg-[#F47F16] hover:bg-orange-600 text-white text-xs font-bold transition">Export PDF</a>
-                            <a href="/reports/export-csv?<?= htmlspecialchars($dashboardExportQuery) ?>" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-[#29B6F6] hover:text-white text-xs font-semibold transition">Export CSV</a>
-                        </div>
+                <!-- 3. Work Done & Minutes Talked (4 Calm Google Headline Metrics) -->
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                    <a href="<?= htmlspecialchars($drillUrl('connected')) ?>" class="clean-tile rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] hover:border-[#1A73E8] p-5">
+                        <p class="text-xs font-medium text-[#5F6368] dark:text-slate-400">Minutes talked</p>
+                        <p class="text-2xl font-semibold text-[#202124] dark:text-white mt-2 tracking-tight"><?= $totalTalkMinutes ?> min</p>
+                        <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1"><?= htmlspecialchars((string) $dashboardMetrics['call_duration']) ?></p>
+                    </a>
+
+                    <a href="<?= htmlspecialchars($drillUrl('all')) ?>" class="clean-tile rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] hover:border-[#1A73E8] p-5">
+                        <p class="text-xs font-medium text-[#5F6368] dark:text-slate-400">Work done (calls)</p>
+                        <p class="text-2xl font-semibold text-[#202124] dark:text-white mt-2 tracking-tight"><?= (int) $dashboardMetrics['total_calls'] ?></p>
+                        <p class="text-xs text-emerald-600 dark:text-emerald-400 mt-1"><?= $dashboardMetrics['connect_rate_percent'] ?>% answered</p>
+                    </a>
+
+                    <a href="<?= htmlspecialchars($drillUrl('outgoing')) ?>" class="clean-tile rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] hover:border-[#1A73E8] p-5">
+                        <p class="text-xs font-medium text-[#5F6368] dark:text-slate-400">In / Out calls</p>
+                        <p class="text-2xl font-semibold text-[#202124] dark:text-white mt-2 tracking-tight"><?= (int) $dashboardMetrics['incoming'] ?> / <?= (int) $dashboardMetrics['outgoing'] ?></p>
+                        <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1"><?= (int) $dashboardMetrics['unique_clients'] ?> unique clients</p>
+                    </a>
+
+                    <a href="/?tab=missed" class="clean-tile rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] hover:border-rose-400 p-5">
+                        <p class="text-xs font-medium text-[#5F6368] dark:text-slate-400">Needs callback</p>
+                        <p class="text-2xl font-semibold <?= (int) $dashboardMetrics['never_attended'] > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[#202124] dark:text-white' ?> mt-2 tracking-tight"><?= (int) $dashboardMetrics['never_attended'] ?></p>
+                        <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1"><?= (int) $dashboardMetrics['not_pickup_by_client'] ?> not picked up</p>
+                    </a>
+                </div>
+
+                <!-- 4. Clean 10-Item Call Summary Grid (Minimalist Google Styling) -->
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <div class="flex items-center justify-between mb-4">
+                        <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Call Summary — <?= htmlspecialchars($activeWindow['label']) ?></h2>
+                        <a href="<?= htmlspecialchars($drillUrl('all')) ?>" class="text-xs font-medium text-[#1A73E8] dark:text-[#8AB4F8] hover:underline">Open full report</a>
                     </div>
+
+                    <div class="grid grid-cols-2 gap-3">
+                        <a href="<?= htmlspecialchars($drillUrl('all')) ?>" class="clean-tile p-4 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-[#1A73E8]">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= (int) $dashboardMetrics['total_calls'] ?></div>
+                            <div class="text-xs text-[#5F6368] dark:text-slate-400 mt-0.5">Total Calls</div>
+                        </a>
+                        <a href="<?= htmlspecialchars($drillUrl('connected')) ?>" class="clean-tile p-4 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-[#1A73E8]">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= htmlspecialchars((string) $dashboardMetrics['call_duration']) ?></div>
+                            <div class="text-xs text-[#5F6368] dark:text-slate-400 mt-0.5">Call Duration</div>
+                        </a>
+
+                        <a href="<?= htmlspecialchars($drillUrl('incoming')) ?>" class="clean-tile p-4 rounded-xl bg-white dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-emerald-500">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= (int) $dashboardMetrics['incoming'] ?></div>
+                            <div class="text-xs font-medium text-emerald-700 dark:text-emerald-400 mt-0.5">&#8601; Incoming</div>
+                        </a>
+                        <a href="<?= htmlspecialchars($drillUrl('incoming')) ?>" class="clean-tile p-4 rounded-xl bg-white dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-emerald-500">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= htmlspecialchars($dashboardIncomingDur) ?></div>
+                            <div class="text-xs font-medium text-emerald-700 dark:text-emerald-400 mt-0.5">&#8601; Incoming Duration</div>
+                        </a>
+
+                        <a href="<?= htmlspecialchars($drillUrl('outgoing')) ?>" class="clean-tile p-4 rounded-xl bg-white dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-[#F47F16]">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= (int) $dashboardMetrics['outgoing'] ?></div>
+                            <div class="text-xs font-medium text-[#C2410C] dark:text-[#FF9E44] mt-0.5">&#8598; Outgoing</div>
+                        </a>
+                        <a href="<?= htmlspecialchars($drillUrl('outgoing')) ?>" class="clean-tile p-4 rounded-xl bg-white dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-[#F47F16]">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= htmlspecialchars($dashboardOutgoingDur) ?></div>
+                            <div class="text-xs font-medium text-[#C2410C] dark:text-[#FF9E44] mt-0.5">&#8598; Outgoing Duration</div>
+                        </a>
+
+                        <a href="<?= htmlspecialchars($drillUrl('missed')) ?>" class="clean-tile p-4 rounded-xl bg-white dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-rose-400">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= (int) $dashboardMetrics['missed'] ?></div>
+                            <div class="text-xs font-medium text-rose-600 dark:text-rose-400 mt-0.5">Missed</div>
+                        </a>
+                        <a href="<?= htmlspecialchars($drillUrl('rejected')) ?>" class="clean-tile p-4 rounded-xl bg-white dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-rose-400">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= (int) $dashboardMetrics['rejected'] ?></div>
+                            <div class="text-xs font-medium text-rose-600 dark:text-rose-400 mt-0.5">Rejected</div>
+                        </a>
+
+                        <a href="<?= htmlspecialchars($drillUrl('never_attended')) ?>" class="clean-tile p-4 rounded-xl bg-white dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-rose-400">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= (int) $dashboardMetrics['never_attended'] ?></div>
+                            <div class="text-xs font-medium text-rose-600 dark:text-rose-400 mt-0.5">Never Attended</div>
+                        </a>
+                        <a href="<?= htmlspecialchars($drillUrl('not_pickup')) ?>" class="clean-tile p-4 rounded-xl bg-white dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] hover:border-rose-400">
+                            <div class="text-xl font-semibold text-[#202124] dark:text-white"><?= (int) $dashboardMetrics['not_pickup_by_client'] ?></div>
+                            <div class="text-xs font-medium text-rose-600 dark:text-rose-400 mt-0.5">Not Pickup by Client</div>
+                        </a>
+                    </div>
+                </div>
+
+                <!-- 5. Latest Synced Calls (Simple Clean List) -->
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <div class="flex items-center justify-between mb-4">
+                        <div>
+                            <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Recent Activity</h2>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400">Latest <?= min(10, count($dashboardCalls)) ?> of <?= count($dashboardCalls) ?> calls in <?= htmlspecialchars($activeWindow['label']) ?></p>
+                        </div>
+                        <a href="<?= htmlspecialchars($drillUrl('all')) ?>" class="text-xs font-medium text-[#1A73E8] dark:text-[#8AB4F8] hover:underline">View all</a>
+                    </div>
+
                     <div class="overflow-x-auto">
                         <table class="w-full text-left border-collapse text-sm">
                             <thead>
-                                <tr class="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-400">
-                                    <th class="py-2.5 px-2">Date &amp; Time</th>
-                                    <th class="py-2.5 px-2">Caller</th>
-                                    <th class="py-2.5 px-2">Type</th>
-                                    <th class="py-2.5 px-2">Duration</th>
-                                    <th class="py-2.5 px-2">SIM / Agent</th>
-                                    <th class="py-2.5 px-2">Note / Tag</th>
+                                <tr class="border-b border-[#E8EAED] dark:border-[#2D333E] text-xs text-[#5F6368] dark:text-slate-400">
+                                    <th class="py-2.5 px-2 font-medium">Time</th>
+                                    <th class="py-2.5 px-2 font-medium">Caller</th>
+                                    <th class="py-2.5 px-2 font-medium">Type</th>
+                                    <th class="py-2.5 px-2 font-medium">Duration</th>
+                                    <th class="py-2.5 px-2 font-medium">Phone</th>
                                 </tr>
                             </thead>
-                            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                            <tbody class="divide-y divide-[#F1F3F4] dark:divide-[#2D333E]">
                                 <?php if (empty($dashboardCalls)): ?>
-                                    <tr><td colspan="6" class="py-8 text-center text-slate-400 text-sm">No calls recorded for <?= htmlspecialchars($activeWindow['label']) ?> (<?= htmlspecialchars($activeWindow['subtitle']) ?>).</td></tr>
+                                    <tr><td colspan="5" class="py-8 text-center text-xs text-[#5F6368]">No calls recorded for <?= htmlspecialchars($activeWindow['label']) ?>.</td></tr>
                                 <?php else: ?>
-                                    <?php foreach (array_slice($dashboardCalls, 0, 12) as $call):
+                                    <?php foreach (array_slice($dashboardCalls, 0, 10) as $call):
                                         $cSec = oasisCallTimestampSec($call);
                                     ?>
-                                        <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                                            <td class="py-2.5 px-2 text-xs whitespace-nowrap">
-                                                <p class="font-semibold text-[#1A1D21] dark:text-white"><?= date('d M Y', $cSec) ?></p>
-                                                <p class="text-[11px] text-slate-400"><?= date('H:i:s', $cSec) ?></p>
+                                        <tr class="hover:bg-[#F8F9FA] dark:hover:bg-white/[0.02]">
+                                            <td class="py-3 px-2 text-xs text-[#5F6368] dark:text-slate-400 whitespace-nowrap"><?= date('d M, H:i', $cSec) ?></td>
+                                            <td class="py-3 px-2">
+                                                <p class="font-medium text-[#202124] dark:text-white"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
+                                                <?php if (!empty($call['contact_name']) && $call['contact_name'] !== $call['client_phone']): ?>
+                                                    <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars($call['client_phone']) ?></p>
+                                                <?php endif; ?>
                                             </td>
-                                            <td class="py-2.5 px-2">
-                                                <p class="font-semibold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
-                                                <p class="text-xs text-slate-500"><?= htmlspecialchars($call['client_phone']) ?></p>
-                                            </td>
-                                            <td class="py-2.5 px-2">
-                                                <span class="px-2 py-0.5 rounded-md text-xs font-bold <?= $call['call_type'] === 'INCOMING' ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : ($call['call_type'] === 'OUTGOING' ? 'bg-orange-500/15 text-[#F47F16]' : 'bg-rose-500/15 text-rose-500') ?>">
-                                                    <?= htmlspecialchars($call['call_type']) ?>
+                                            <td class="py-3 px-2 text-xs font-medium">
+                                                <span class="<?= $call['call_type'] === 'INCOMING' ? 'text-emerald-700 dark:text-emerald-400' : ($call['call_type'] === 'OUTGOING' ? 'text-[#C2410C] dark:text-[#FF9E44]' : 'text-rose-600 dark:text-rose-400') ?>">
+                                                    <?= ucfirst(strtolower((string) $call['call_type'])) ?>
                                                 </span>
                                             </td>
-                                            <td class="py-2.5 px-2 text-xs font-semibold whitespace-nowrap"><?= htmlspecialchars(PortalEngine::formatDuration((int) $call['duration_seconds'])) ?></td>
-                                            <td class="py-2.5 px-2 text-xs text-slate-500"><?= htmlspecialchars($call['sim_slot_label']) ?> • <?= htmlspecialchars($call['agent_name'] ?: 'Agent') ?></td>
-                                            <td class="py-2.5 px-2 text-xs">
-                                                <?php if (!empty($call['disposition_tag'])): ?>
-                                                    <span class="px-2 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] font-semibold"><?= htmlspecialchars($call['disposition_tag']) ?></span>
-                                                <?php endif; ?>
-                                                <?php if (!empty($call['note'])): ?>
-                                                    <span class="text-slate-500 dark:text-slate-400 ml-1"><?= htmlspecialchars($call['note']) ?></span>
-                                                <?php endif; ?>
-                                            </td>
+                                            <td class="py-3 px-2 text-xs font-medium text-[#202124] dark:text-slate-200 whitespace-nowrap"><?= htmlspecialchars(PortalEngine::formatDuration((int) $call['duration_seconds'])) ?></td>
+                                            <td class="py-3 px-2 text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars($call['agent_name'] ?: $call['sim_slot_label']) ?></td>
                                         </tr>
                                     <?php endforeach; ?>
                                 <?php endif; ?>
@@ -1178,127 +1170,6 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
                         </table>
                     </div>
                 </div>
-
-                <!-- 4. Period Comparison Matrix (Today | Yesterday | Last 7 Days) -->
-                <div>
-                    <div class="flex items-center justify-between mb-3">
-                        <div>
-                            <h2 class="text-base font-bold text-[#1A1D21] dark:text-white">Period Comparison Snapshot</h2>
-                            <p class="text-xs text-slate-500 dark:text-slate-400">Quick side-by-side overview across Today, Yesterday, and Last 7 Days</p>
-                        </div>
-                        <a href="/?tab=reports" class="text-xs font-bold text-[#0288D1] dark:text-[#29B6F6] hover:underline">Open Full Reports &rarr;</a>
-                    </div>
-
-                    <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                        <?php foreach ($periodCards as $card):
-                            $m = $card['metrics'];
-                            $rangeKey = $card['range'];
-                            $barClass = $card['accent'] === 'orange' ? 'from-[#F47F16] to-amber-400' : 'from-[#29B6F6] to-cyan-400';
-                        ?>
-                            <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 shadow-sm overflow-hidden">
-                                <div class="h-1.5 bg-gradient-to-r <?= $barClass ?>"></div>
-                                <div class="p-5">
-                                    <div class="flex items-center justify-between mb-4">
-                                        <div>
-                                            <h3 class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($card['title']) ?></h3>
-                                            <p class="text-xs text-slate-500 dark:text-slate-400"><?= htmlspecialchars($card['subtitle']) ?></p>
-                                        </div>
-                                        <span class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-bold text-[#0288D1] dark:text-[#29B6F6]">
-                                            <?= $m['connect_rate_percent'] ?>% Connected
-                                        </span>
-                                    </div>
-
-                                    <div class="grid grid-cols-2 gap-2.5 text-xs">
-                                        <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=all" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232] hover:ring-1 hover:ring-[#29B6F6] transition">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['total_calls'] ?></div>
-                                            <div class="text-slate-500 dark:text-slate-400 font-medium mt-0.5">Total Calls</div>
-                                        </a>
-                                        <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($m['call_duration']) ?></div>
-                                            <div class="text-slate-500 dark:text-slate-400 font-medium mt-0.5">Call Duration</div>
-                                        </div>
-                                        <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=incoming" class="p-3 rounded-xl bg-emerald-500/5 dark:bg-emerald-500/10 border border-emerald-500/15 hover:border-emerald-500/50 transition">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['incoming'] ?></div>
-                                            <div class="text-emerald-600 dark:text-emerald-400 font-semibold mt-0.5">&#8601; Incoming</div>
-                                        </a>
-                                        <div class="p-3 rounded-xl bg-emerald-500/5 dark:bg-emerald-500/10 border border-emerald-500/15">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars(PortalEngine::formatDuration((int) $m['incoming_duration_seconds'])) ?></div>
-                                            <div class="text-emerald-600 dark:text-emerald-400 font-semibold mt-0.5">&#8601; Incoming Dur.</div>
-                                        </div>
-                                        <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=outgoing" class="p-3 rounded-xl bg-orange-500/5 dark:bg-orange-500/10 border border-orange-500/15 hover:border-[#F47F16] transition">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['outgoing'] ?></div>
-                                            <div class="text-[#F47F16] font-semibold mt-0.5">&#8598; Outgoing</div>
-                                        </a>
-                                        <div class="p-3 rounded-xl bg-orange-500/5 dark:bg-orange-500/10 border border-orange-500/15">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= htmlspecialchars(PortalEngine::formatDuration((int) $m['outgoing_duration_seconds'])) ?></div>
-                                            <div class="text-[#F47F16] font-semibold mt-0.5">&#8598; Outgoing Dur.</div>
-                                        </div>
-                                        <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=missed" class="p-3 rounded-xl bg-rose-500/5 dark:bg-rose-500/10 border border-rose-500/15 hover:border-rose-500 transition">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['missed'] ?></div>
-                                            <div class="text-rose-600 dark:text-rose-400 font-semibold mt-0.5">Missed</div>
-                                        </a>
-                                        <a href="/?tab=reports&range=<?= $rangeKey ?>&filter=not_pickup" class="p-3 rounded-xl bg-rose-500/5 dark:bg-rose-500/10 border border-rose-500/15 hover:border-rose-500 transition">
-                                            <div class="text-base font-extrabold text-[#1A1D21] dark:text-white"><?= $m['not_pickup_by_client'] ?></div>
-                                            <div class="text-rose-500 font-semibold mt-0.5">Not Pickup</div>
-                                        </a>
-                                    </div>
-                                </div>
-                            </div>
-                        <?php endforeach; ?>
-                    </div>
-                </div>
-
-                <script>
-                    function toggleDashCustomDate() {
-                        const f = document.getElementById('dashCustomDateForm');
-                        if (f) {
-                            f.classList.remove('hidden');
-                            f.classList.add('flex');
-                        }
-                    }
-                    const hourlyCtx = document.getElementById('dashboardHourlyChart');
-                    if (hourlyCtx) {
-                        const labels = Array.from({length: 24}, (_, h) => `${String(h).padStart(2, '0')}h`);
-                        const dataPoints = <?= json_encode(array_values($hourlyBuckets)) ?>;
-                        const maxVal = Math.max(...dataPoints, 1);
-                        new Chart(hourlyCtx, {
-                            type: 'bar',
-                            data: {
-                                labels: labels,
-                                datasets: [{
-                                    label: 'Calls',
-                                    data: dataPoints,
-                                    backgroundColor: dataPoints.map(v => (v === maxVal && v > 0) ? '#F47F16' : '#29B6F6'),
-                                    borderRadius: 6
-                                }]
-                            },
-                            options: {
-                                responsive: true,
-                                maintainAspectRatio: false,
-                                scales: {
-                                    y: { beginAtZero: true, ticks: { precision: 0, color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.14)' } },
-                                    x: { ticks: { color: '#94a3b8' }, grid: { display: false } }
-                                },
-                                plugins: { legend: { display: false } }
-                            }
-                        });
-                    }
-                    const mixCtx = document.getElementById('callMixChart');
-                    if (mixCtx) {
-                        new Chart(mixCtx, {
-                            type: 'doughnut',
-                            data: {
-                                labels: ['Incoming', 'Outgoing', 'Missed / Rejected'],
-                                datasets: [{
-                                    data: [<?= (int) $dashboardMetrics['incoming'] ?>, <?= (int) $dashboardMetrics['outgoing'] ?>, <?= (int) ($dashboardMetrics['missed'] + $dashboardMetrics['rejected']) ?>],
-                                    backgroundColor: ['#10B981', '#F47F16', '#EF4444'],
-                                    borderWidth: 0
-                                }]
-                            },
-                            options: { responsive: true, maintainAspectRatio: false, cutout: '68%', plugins: { legend: { display: false } } }
-                        });
-                    }
-                </script>
 
             <?php elseif ($activeTab === 'reports'): ?>
                 <!-- Full Searchable, Custom-Date Filterable Reports Tab with Summary & PDF Export -->
@@ -2071,9 +1942,6 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
             <?php elseif ($activeTab === 'ios_dialer'): ?>
                 <?php renderOasisIosDialerTab($currentUser, $leads, $allCalls, $neverAttendedGroups); ?>
 
-            <?php elseif ($activeTab === 'superadmin'): ?>
-                <?php renderOasisSuperAdminTab($engine, $currentUser, $plans); ?>
-
             <?php else: ?>
                 <!-- Workspace Settings -->
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -2112,33 +1980,54 @@ $pairedDevicesCount = count(array_filter($agents, fn ($a) => !empty($a['device_u
         </main>
     </div>
 
-    <!-- Native-Style iOS / Mobile Bottom Tab Bar -->
-    <nav class="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#111827]/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
-        <div class="grid grid-cols-5 gap-1 text-center text-[10px] font-bold">
-            <a href="/?tab=summary" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'summary' ? 'text-[#0288D1] dark:text-[#29B6F6] bg-sky-500/10' : 'text-slate-500 dark:text-slate-400' ?>">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
-                <span>Dashboard</span>
-            </a>
-            <a href="/?tab=ios_dialer" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'ios_dialer' ? 'text-[#F47F16] bg-orange-500/10' : 'text-slate-500 dark:text-slate-400' ?>">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/></svg>
-                <span>Dialer</span>
-            </a>
-            <a href="/?tab=reports" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'reports' ? 'text-[#0288D1] dark:text-[#29B6F6] bg-sky-500/10' : 'text-slate-500 dark:text-slate-400' ?>">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
-                <span>Reports</span>
-            </a>
-            <a href="/?tab=missed" class="relative py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'missed' ? 'text-rose-500 bg-rose-500/10' : 'text-slate-500 dark:text-slate-400' ?>">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07"/><line x1="22" y1="2" x2="2" y2="22"/></svg>
-                <?php if ($unattendedMissedCount > 0): ?>
-                    <span class="absolute top-0.5 right-3 px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-extrabold"><?= $unattendedMissedCount ?></span>
-                <?php endif; ?>
-                <span>Missed</span>
-            </a>
-            <button type="button" onclick="toggleMobileMoreSheet()" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 text-slate-500 dark:text-slate-400">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/><circle cx="5" cy="12" r="1.5"/></svg>
-                <span>More</span>
-            </button>
-        </div>
+    <!-- Role-Aware Mobile Bottom Tab Bar -->
+    <nav class="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#1B1F27]/95 backdrop-blur border-t border-[#E8EAED] dark:border-[#2D333E] px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+        <?php if ($isInSuperAdminMode): ?>
+            <div class="grid grid-cols-4 gap-1 text-center text-[10px] font-medium">
+                <a href="/?tab=sa_overview" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'sa_overview' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+                    <span>Revenue</span>
+                </a>
+                <a href="/?tab=sa_accounts" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'sa_accounts' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg>
+                    <span>Accounts</span>
+                </a>
+                <a href="/?tab=sa_users" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'sa_users' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+                    <span>Users</span>
+                </a>
+                <a href="/?tab=sa_plans" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'sa_plans' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/></svg>
+                    <span>Pricing</span>
+                </a>
+            </div>
+        <?php else: ?>
+            <div class="grid grid-cols-5 gap-1 text-center text-[10px] font-medium">
+                <a href="/?tab=summary" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'summary' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+                    <span>Overview</span>
+                </a>
+                <a href="/?tab=ios_dialer" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'ios_dialer' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/></svg>
+                    <span>Dialer</span>
+                </a>
+                <a href="/?tab=reports" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'reports' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+                    <span>Reports</span>
+                </a>
+                <a href="/?tab=missed" class="relative py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'missed' ? 'text-rose-600 bg-rose-50 dark:bg-rose-500/15' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07"/><line x1="22" y1="2" x2="2" y2="22"/></svg>
+                    <?php if ($unattendedMissedCount > 0): ?>
+                        <span class="absolute top-0.5 right-3 px-1.5 rounded-full bg-rose-500 text-white text-[9px] font-semibold"><?= $unattendedMissedCount ?></span>
+                    <?php endif; ?>
+                    <span>Missed</span>
+                </a>
+                <button type="button" onclick="toggleMobileMoreSheet()" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 text-[#5F6368] dark:text-slate-400">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/><circle cx="5" cy="12" r="1.5"/></svg>
+                    <span>More</span>
+                </button>
+            </div>
+        <?php endif; ?>
     </nav>
 
     <!-- iOS Mobile "More" Action Sheet -->

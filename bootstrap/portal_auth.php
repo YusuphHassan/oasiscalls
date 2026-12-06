@@ -123,7 +123,10 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         $pdo->prepare("UPDATE portal_users SET last_login_at = ?, updated_at = ? WHERE id = ?")
             ->execute([$now, $now, $user['id']]);
 
-        header('Location: /?tab=summary');
+        $destTab = ((int) ($user['is_super_admin'] ?? 0) === 1 || strtolower((string) ($user['email'] ?? '')) === 'admin@oasistech.co.tz')
+            ? 'sa_overview'
+            : 'summary';
+        header('Location: /?tab=' . $destTab);
         exit;
     }
 

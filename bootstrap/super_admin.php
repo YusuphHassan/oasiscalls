@@ -27,6 +27,11 @@ function oasisIsSuperAdmin(?array $user): bool
     return false;
 }
 
+function oasisIsSuperAdminTab(string $tab): bool
+{
+    return in_array($tab, ['sa_overview', 'sa_accounts', 'sa_users', 'sa_plans', 'superadmin'], true);
+}
+
 /**
  * Handle all POST /superadmin/* routes securely.
  */
@@ -42,8 +47,13 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
         exit;
     }
 
+    $returnTab = trim((string) ($_POST['return_tab'] ?? 'sa_overview'));
+    if (!oasisIsSuperAdminTab($returnTab)) {
+        $returnTab = 'sa_overview';
+    }
+
     if ($method !== 'POST') {
-        header('Location: /?tab=superadmin');
+        header('Location: /?tab=' . urlencode($returnTab));
         exit;
     }
 
@@ -55,7 +65,7 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
         $code = strtolower(trim((string) ($_POST['plan_code'] ?? '')));
         if (!in_array($code, ['starter', 'growth', 'enterprise'], true)) {
             $_SESSION['flash_error'] = 'Invalid subscription plan code.';
-            header('Location: /?tab=superadmin');
+            header('Location: /?tab=sa_plans');
             exit;
         }
 
@@ -97,21 +107,21 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
             $monthlyKes, $annualKes, $maxAgents, $maxApiKeys, $retentionDays, $badge, $now,
         ]);
 
-        $_SESSION['flash_status'] = "Updated '{$name}' plan pricing & limits (TZS " . number_format($monthlyTzs) . "/mo, up to {$maxAgents} phones).";
-        header('Location: /?tab=superadmin');
+        $_SESSION['flash_status'] = "Saved '{$name}' plan pricing (TZS " . number_format($monthlyTzs) . "/mo, up to {$maxAgents} phones).";
+        header('Location: /?tab=sa_plans');
         exit;
     }
 
-    // 2. Activate / Deactivate Client Organization Account (Tenant)
+    // 2. Activate / Deactivate Client Organization Account
     if ($uri === '/superadmin/tenants/toggle') {
         $targetTenantId = (int) ($_POST['tenant_id'] ?? 0);
         if ($targetTenantId <= 0) {
-            header('Location: /?tab=superadmin');
+            header('Location: /?tab=sa_accounts');
             exit;
         }
         if ($targetTenantId === (int) $currentUser['tenant_id']) {
             $_SESSION['flash_error'] = 'You cannot deactivate your own active Super Admin organization.';
-            header('Location: /?tab=superadmin');
+            header('Location: /?tab=sa_accounts');
             exit;
         }
         $stmt = $pdo->prepare("SELECT id, name, COALESCE(is_active, 1) AS is_active FROM tenants WHERE id = ? LIMIT 1");
@@ -122,22 +132,22 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
             $pdo->prepare("UPDATE tenants SET is_active = ?, updated_at = ? WHERE id = ?")
                 ->execute([$newState, $now, $targetTenantId]);
             $verb = $newState === 1 ? 'Activated' : 'Deactivated';
-            $_SESSION['flash_status'] = "{$verb} organization '{$targetTenant['name']}'.";
+            $_SESSION['flash_status'] = "{$verb} account '{$targetTenant['name']}'.";
         }
-        header('Location: /?tab=superadmin');
+        header('Location: /?tab=sa_accounts');
         exit;
     }
 
-    // 3. Super Admin Override Client Organization Plan
+    // 3. Super Admin Change Client Plan
     if ($uri === '/superadmin/tenants/plan') {
         $targetTenantId = (int) ($_POST['tenant_id'] ?? 0);
         $planCode = strtolower(trim((string) ($_POST['plan_code'] ?? 'growth')));
         if ($targetTenantId > 0 && in_array($planCode, ['starter', 'growth', 'enterprise'], true)) {
             $pdo->prepare("UPDATE tenants SET plan_code = ?, updated_at = ? WHERE id = ?")
                 ->execute([$planCode, $now, $targetTenantId]);
-            $_SESSION['flash_status'] = "Updated client organization plan to " . strtoupper($planCode) . ".";
+            $_SESSION['flash_status'] = 'Updated organization plan to ' . ucfirst($planCode) . '.';
         }
-        header('Location: /?tab=superadmin');
+        header('Location: /?tab=sa_accounts');
         exit;
     }
 
@@ -148,7 +158,7 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
 
         if ($targetUserId <= 0) {
             $_SESSION['flash_error'] = 'Select a valid user to reset password.';
-            header('Location: /?tab=superadmin');
+            header('Location: /?tab=sa_users');
             exit;
         }
 
@@ -163,17 +173,16 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
         $targetUser = $stmt->fetch();
         if (!$targetUser) {
             $_SESSION['flash_error'] = 'Client user not found.';
-            header('Location: /?tab=superadmin');
+            header('Location: /?tab=sa_users');
             exit;
         }
 
         if ($customPassword !== '' && strlen($customPassword) < 6) {
             $_SESSION['flash_error'] = 'Custom password must be at least 6 characters (or leave blank to auto-generate).';
-            header('Location: /?tab=superadmin');
+            header('Location: /?tab=sa_users');
             exit;
         }
 
-        // Auto-generate readable strong temporary password if blank
         if ($customPassword === '') {
             $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
             $gen = 'Oasis@';
@@ -194,20 +203,20 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
             'tenant' => $targetUser['tenant_name'],
             'password' => $newPassword,
         ];
-        $_SESSION['flash_status'] = "Password reset successfully for {$targetUser['email']}.";
-        header('Location: /?tab=superadmin');
+        $_SESSION['flash_status'] = "Password reset for {$targetUser['email']}.";
+        header('Location: /?tab=sa_users');
         exit;
     }
 
-    // 5. Enable / Disable Individual Client User
+    // 5. Enable / Disable Client User
     if ($uri === '/superadmin/users/toggle-active') {
         $targetUserId = (int) ($_POST['user_id'] ?? 0);
         if ($targetUserId > 0 && $targetUserId !== (int) $currentUser['id']) {
             $pdo->prepare("UPDATE portal_users SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END, updated_at = ? WHERE id = ?")
                 ->execute([$now, $targetUserId]);
-            $_SESSION['flash_status'] = 'Updated user login status.';
+            $_SESSION['flash_status'] = 'Updated user login access.';
         }
-        header('Location: /?tab=superadmin');
+        header('Location: /?tab=sa_users');
         exit;
     }
 
@@ -217,26 +226,27 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
         if ($targetUserId > 0 && $targetUserId !== (int) $currentUser['id']) {
             $pdo->prepare("UPDATE portal_users SET is_super_admin = CASE WHEN is_super_admin = 1 THEN 0 ELSE 1 END, updated_at = ? WHERE id = ?")
                 ->execute([$now, $targetUserId]);
-            $_SESSION['flash_status'] = 'Updated Super Admin privileges.';
+            $_SESSION['flash_status'] = 'Updated Super Admin permission.';
         }
-        header('Location: /?tab=superadmin');
+        header('Location: /?tab=sa_users');
         exit;
     }
 
-    header('Location: /?tab=superadmin');
+    header('Location: /?tab=sa_overview');
     exit;
 }
 
 /**
- * Render the Super Admin Control Center UI.
+ * Render the Google-Clean Super Admin Platform Console (Overview & Revenue | Accounts | Users | Plans).
  */
-function renderOasisSuperAdminTab(PortalEngine $engine, array $currentUser, array $plans): void
+function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, array $plans, string $activeTab): void
 {
     if (!oasisIsSuperAdmin($currentUser)) {
-        echo '<div class="rounded-2xl bg-rose-500/10 border border-rose-500/30 p-6 text-rose-600 dark:text-rose-400 font-bold">Access denied. Super Admin privileges are required.</div>';
+        echo '<div class="rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 p-5 text-sm text-rose-700 dark:text-rose-300 font-medium">Access denied. Super Admin privileges are required.</div>';
         return;
     }
 
+    $section = ($activeTab === 'superadmin') ? 'sa_overview' : $activeTab;
     $pdo = $engine->pdo;
     $resetResult = $_SESSION['superadmin_reset_result'] ?? null;
     unset($_SESSION['superadmin_reset_result']);
@@ -247,9 +257,10 @@ function renderOasisSuperAdminTab(PortalEngine $engine, array $currentUser, arra
                (SELECT COUNT(*) FROM portal_users u WHERE u.tenant_id = t.id) AS users_count,
                (SELECT COUNT(*) FROM agents a WHERE a.tenant_id = t.id) AS agents_count,
                (SELECT COUNT(*) FROM agents a WHERE a.tenant_id = t.id AND a.device_uuid IS NOT NULL AND a.device_uuid != '') AS paired_phones_count,
-               (SELECT COUNT(*) FROM call_logs c WHERE c.tenant_id = t.id) AS calls_count
+               (SELECT COUNT(*) FROM call_logs c WHERE c.tenant_id = t.id) AS calls_count,
+               (SELECT MAX(a.last_sync_at) FROM agents a WHERE a.tenant_id = t.id) AS last_device_sync
         FROM tenants t
-        ORDER BY t.id ASC
+        ORDER BY t.id DESC
     ")->fetchAll();
 
     $allUsers = $pdo->query("
@@ -257,210 +268,271 @@ function renderOasisSuperAdminTab(PortalEngine $engine, array $currentUser, arra
                u.last_login_at, u.created_at, t.name AS tenant_name, COALESCE(t.is_active, 1) AS tenant_is_active
         FROM portal_users u
         JOIN tenants t ON t.id = u.tenant_id
-        ORDER BY t.id ASC, u.id ASC
+        ORDER BY u.id DESC
     ")->fetchAll();
 
-    $totalOrgs = count($allTenants);
-    $activeOrgs = count(array_filter($allTenants, fn (array $t) => (int) $t['is_active'] === 1));
-    $totalPhones = array_sum(array_map(fn (array $t) => (int) $t['paired_phones_count'], $allTenants));
-    $totalPlatformCalls = array_sum(array_map(fn (array $t) => (int) $t['calls_count'], $allTenants));
+    $recentInvoices = $pdo->query("
+        SELECT inv.*, t.name AS tenant_name
+        FROM subscription_invoices inv
+        LEFT JOIN tenants t ON t.id = inv.tenant_id
+        ORDER BY inv.id DESC
+        LIMIT 20
+    ")->fetchAll();
+
+    // Compute real Platform Revenue & MRR metrics
+    $mrrTzs = 0.0;
+    $activeOrgs = 0;
+    $suspendedOrgs = 0;
+    $totalPairedPhones = 0;
+    $totalPlatformCalls = 0;
+    $planStats = [
+        'starter' => ['count' => 0, 'mrr_tzs' => 0.0],
+        'growth' => ['count' => 0, 'mrr_tzs' => 0.0],
+        'enterprise' => ['count' => 0, 'mrr_tzs' => 0.0],
+    ];
+
+    foreach ($allTenants as $t) {
+        $isAct = ((int) $t['is_active'] === 1);
+        $isInternalOwnerOrg = strtolower((string) ($t['slug'] ?? '')) === 'oasis-technologies';
+        $pCode = strtolower((string) ($t['plan_code'] ?? 'starter'));
+        if (!isset($plans[$pCode])) {
+            $pCode = 'starter';
+        }
+        $cycle = strtolower((string) ($t['billing_cycle'] ?? 'monthly'));
+        $planPriceTzs = ($cycle === 'annual')
+            ? (float) ($plans[$pCode]['annual_tzs'] ?? 0)
+            : (float) ($plans[$pCode]['monthly_tzs'] ?? 0);
+
+        $totalPairedPhones += (int) $t['paired_phones_count'];
+        $totalPlatformCalls += (int) $t['calls_count'];
+
+        if ($isAct) {
+            $activeOrgs++;
+            if (!$isInternalOwnerOrg) {
+                $mrrTzs += $planPriceTzs;
+                if (isset($planStats[$pCode])) {
+                    $planStats[$pCode]['count']++;
+                    $planStats[$pCode]['mrr_tzs'] += $planPriceTzs;
+                }
+            }
+        } else {
+            $suspendedOrgs++;
+        }
+    }
+
+    $collectedTzs = 0.0;
+    foreach ($recentInvoices as $inv) {
+        if (strtoupper((string) ($inv['status'] ?? '')) === 'PAID') {
+            $cur = strtoupper((string) ($inv['currency'] ?? 'TZS'));
+            $amt = (float) ($inv['amount_local'] ?? 0);
+            if ($amt <= 0) {
+                $amt = (float) ($inv['amount_usd'] ?? 0) * 2600;
+            }
+            if ($cur === 'USD') {
+                $amt = (float) ($inv['amount_usd'] ?? 0) * 2600;
+            } elseif ($cur === 'KES') {
+                $amt = $amt * 20;
+            }
+            $collectedTzs += $amt;
+        }
+    }
     ?>
 
-    <div class="space-y-6">
-        <!-- Password Reset Result Banner -->
-        <?php if (is_array($resetResult)): ?>
-            <div class="rounded-2xl bg-gradient-to-r from-emerald-500/15 to-sky-500/15 border border-emerald-500/40 p-5 flex flex-wrap items-center justify-between gap-4">
+    <!-- Copyable Password Reset Confirmation (shown whenever Super Admin resets a password) -->
+    <?php if (is_array($resetResult)): ?>
+        <div class="rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 p-4 flex flex-wrap items-center justify-between gap-4">
+            <div>
+                <p class="text-xs font-semibold text-emerald-700 dark:text-emerald-400">New temporary password ready</p>
+                <p class="text-sm font-medium text-[#202124] dark:text-white mt-0.5">
+                    <?= htmlspecialchars((string) $resetResult['name']) ?> (<?= htmlspecialchars((string) $resetResult['email']) ?>) — <?= htmlspecialchars((string) $resetResult['tenant']) ?>
+                </p>
+            </div>
+            <div class="flex items-center gap-2">
+                <code id="saNewPwdCode" class="px-3.5 py-1.5 rounded-lg bg-white dark:bg-[#13161B] border border-emerald-300 dark:border-emerald-500/40 font-mono text-sm font-bold text-[#202124] dark:text-white select-all"><?= htmlspecialchars((string) $resetResult['password']) ?></code>
+                <button type="button" onclick="navigator.clipboard && navigator.clipboard.writeText(document.getElementById('saNewPwdCode').textContent); this.textContent='Copied';"
+                        class="px-3 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-medium transition">Copy</button>
+            </div>
+        </div>
+    <?php endif; ?>
+
+    <?php if ($section === 'sa_overview'): ?>
+        <!-- SUPER ADMIN OVERVIEW & REVENUE -->
+        <div class="space-y-6">
+            <!-- 4 Clean Google-Style Headline Metrics -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <p class="text-xs font-medium text-[#5F6368] dark:text-slate-400">Est. Monthly Revenue (MRR)</p>
+                    <p class="text-2xl font-semibold text-[#202124] dark:text-white mt-2 tracking-tight">TZS <?= number_format($mrrTzs) ?></p>
+                    <p class="text-xs text-emerald-600 dark:text-emerald-400 mt-1.5"><?= $activeOrgs ?> active subscription<?= $activeOrgs === 1 ? '' : 's' ?></p>
+                </div>
+
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <p class="text-xs font-medium text-[#5F6368] dark:text-slate-400">Collected Invoices</p>
+                    <p class="text-2xl font-semibold text-[#202124] dark:text-white mt-2 tracking-tight">TZS <?= number_format($collectedTzs) ?></p>
+                    <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1.5"><?= count($recentInvoices) ?> invoice record<?= count($recentInvoices) === 1 ? '' : 's' ?></p>
+                </div>
+
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <p class="text-xs font-medium text-[#5F6368] dark:text-slate-400">Total Users</p>
+                    <p class="text-2xl font-semibold text-[#202124] dark:text-white mt-2 tracking-tight"><?= count($allUsers) ?></p>
+                    <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1.5">Across <?= count($allTenants) ?> organization<?= count($allTenants) === 1 ? '' : 's' ?><?= $suspendedOrgs > 0 ? " ({$suspendedOrgs} suspended)" : '' ?></p>
+                </div>
+
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
+                    <p class="text-xs font-medium text-[#5F6368] dark:text-slate-400">Connected Phones</p>
+                    <p class="text-2xl font-semibold text-[#202124] dark:text-white mt-2 tracking-tight"><?= $totalPairedPhones ?></p>
+                    <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1.5"><?= number_format($totalPlatformCalls) ?> total calls synced</p>
+                </div>
+            </div>
+
+            <!-- Revenue by Plan (Simple 3-Column Strip) -->
+            <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
+                <div class="flex items-center justify-between mb-4">
+                    <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Revenue by Plan</h2>
+                    <a href="/?tab=sa_plans" class="text-xs font-medium text-[#1A73E8] dark:text-[#38BDF8] hover:underline">Edit plan prices</a>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <?php foreach (['starter', 'growth', 'enterprise'] as $pKey):
+                        $p = $plans[$pKey] ?? null;
+                        if (!$p) continue;
+                        $st = $planStats[$pKey];
+                    ?>
+                        <div class="rounded-xl border border-[#E8EAED] dark:border-[#2D333E] p-4 flex items-center justify-between">
+                            <div>
+                                <p class="text-sm font-semibold text-[#202124] dark:text-white"><?= htmlspecialchars((string) $p['name']) ?></p>
+                                <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-0.5">TZS <?= number_format((float) $p['monthly_tzs']) ?>/mo • <?= (int) $st['count'] ?> active</p>
+                            </div>
+                            <div class="text-right">
+                                <p class="text-sm font-semibold text-[#202124] dark:text-white">TZS <?= number_format($st['mrr_tzs']) ?></p>
+                                <p class="text-[11px] text-[#5F6368] dark:text-slate-400">per month</p>
+                            </div>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+            </div>
+
+            <!-- Two-Column Clean Tables: Recent Accounts & Recent Invoices -->
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
+                    <div class="flex items-center justify-between mb-4">
+                        <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Client Accounts</h2>
+                        <a href="/?tab=sa_accounts" class="text-xs font-medium text-[#1A73E8] dark:text-[#38BDF8] hover:underline">Manage all</a>
+                    </div>
+                    <div class="divide-y divide-[#F1F3F4] dark:divide-[#2D333E] text-sm">
+                        <?php foreach (array_slice($allTenants, 0, 6) as $t):
+                            $tAct = ((int) $t['is_active'] === 1);
+                        ?>
+                            <div class="py-3 flex items-center justify-between gap-3">
+                                <div class="min-w-0">
+                                    <p class="font-medium text-[#202124] dark:text-white truncate"><?= htmlspecialchars((string) $t['name']) ?></p>
+                                    <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= ucfirst((string) ($t['plan_code'] ?? 'starter')) ?> • <?= (int) $t['paired_phones_count'] ?> phone(s) • <?= (int) $t['users_count'] ?> user(s)</p>
+                                </div>
+                                <span class="inline-flex items-center gap-1.5 text-xs font-medium <?= $tAct ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400' ?>">
+                                    <span class="w-1.5 h-1.5 rounded-full <?= $tAct ? 'bg-emerald-500' : 'bg-rose-500' ?>"></span>
+                                    <?= $tAct ? 'Active' : 'Suspended' ?>
+                                </span>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+
+                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
+                    <div class="flex items-center justify-between mb-4">
+                        <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Recent Invoices</h2>
+                        <span class="text-xs text-[#5F6368] dark:text-slate-400">Latest billing activity</span>
+                    </div>
+                    <?php if (empty($recentInvoices)): ?>
+                        <p class="text-xs text-[#5F6368] py-6 text-center">No invoices recorded yet.</p>
+                    <?php else: ?>
+                        <div class="divide-y divide-[#F1F3F4] dark:divide-[#2D333E] text-sm">
+                            <?php foreach (array_slice($recentInvoices, 0, 6) as $inv):
+                                $cur = strtoupper((string) ($inv['currency'] ?? 'TZS'));
+                                $amt = (float) ($inv['amount_local'] ?: $inv['amount_usd']);
+                            ?>
+                                <div class="py-3 flex items-center justify-between gap-3">
+                                    <div class="min-w-0">
+                                        <p class="font-medium text-[#202124] dark:text-white truncate"><?= htmlspecialchars((string) ($inv['tenant_name'] ?: 'Client')) ?></p>
+                                        <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars((string) $inv['invoice_number']) ?> • <?= ucfirst((string) $inv['plan_code']) ?> (<?= htmlspecialchars((string) $inv['billing_cycle']) ?>)</p>
+                                    </div>
+                                    <div class="text-right shrink-0">
+                                        <p class="font-medium text-[#202124] dark:text-white"><?= htmlspecialchars($cur) ?> <?= number_format($amt) ?></p>
+                                        <p class="text-[11px] text-emerald-600 dark:text-emerald-400"><?= htmlspecialchars((string) $inv['status']) ?></p>
+                                    </div>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                    <?php endif; ?>
+                </div>
+            </div>
+        </div>
+
+    <?php elseif ($section === 'sa_accounts'): ?>
+        <!-- SUPER ADMIN CLIENT ACCOUNTS -->
+        <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 space-y-5">
+            <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                    <p class="text-xs font-extrabold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">Client Password Reset Complete</p>
-                    <p class="text-sm font-bold text-[#1A1D21] dark:text-white mt-1">
-                        <?= htmlspecialchars((string) $resetResult['name']) ?> (<?= htmlspecialchars((string) $resetResult['email']) ?>) — <?= htmlspecialchars((string) $resetResult['tenant']) ?>
-                    </p>
-                    <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">Share this new temporary password securely with the client:</p>
+                    <h2 class="text-base font-semibold text-[#202124] dark:text-white">Client Accounts</h2>
+                    <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-0.5">Activate or suspend organizations and adjust subscription plans.</p>
                 </div>
-                <div class="flex items-center gap-2">
-                    <code id="saNewPwdCode" class="px-4 py-2 rounded-xl bg-[#0F172A] text-[#38BDF8] font-mono text-base font-extrabold tracking-wider select-all"><?= htmlspecialchars((string) $resetResult['password']) ?></code>
-                    <button type="button" onclick="navigator.clipboard && navigator.clipboard.writeText(document.getElementById('saNewPwdCode').textContent); this.textContent='Copied!';"
-                            class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">Copy</button>
-                </div>
-            </div>
-        <?php endif; ?>
-
-        <!-- Platform Overview KPI Strip -->
-        <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5">
-                <p class="text-xs font-bold uppercase tracking-wider text-slate-400">Client Organizations</p>
-                <div class="mt-1.5 flex items-baseline gap-2">
-                    <span class="text-2xl font-extrabold text-[#1A1D21] dark:text-white"><?= $totalOrgs ?></span>
-                    <span class="text-xs font-bold text-emerald-500"><?= $activeOrgs ?> active</span>
-                </div>
-            </div>
-            <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5">
-                <p class="text-xs font-bold uppercase tracking-wider text-slate-400">Platform Users</p>
-                <div class="mt-1.5 text-2xl font-extrabold text-[#0288D1] dark:text-[#29B6F6]"><?= count($allUsers) ?></div>
-            </div>
-            <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5">
-                <p class="text-xs font-bold uppercase tracking-wider text-slate-400">Paired Android Phones</p>
-                <div class="mt-1.5 text-2xl font-extrabold text-[#F47F16]"><?= $totalPhones ?></div>
-            </div>
-            <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5">
-                <p class="text-xs font-bold uppercase tracking-wider text-slate-400">Total Synced Calls</p>
-                <div class="mt-1.5 text-2xl font-extrabold text-[#1A1D21] dark:text-white"><?= number_format($totalPlatformCalls) ?></div>
-            </div>
-        </div>
-
-        <!-- 1. Subscription Plan Pricing & Limits Manager -->
-        <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 space-y-4">
-            <div>
-                <h2 class="text-base font-extrabold text-[#1A1D21] dark:text-white">Subscription Plans &amp; Pricing Control</h2>
-                <p class="text-xs text-slate-500 dark:text-slate-400">Changes update live immediately across all client Billing pages, Invoices, and Multi-Phone device limits.</p>
-            </div>
-
-            <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                <?php foreach ($plans as $code => $p): ?>
-                    <form method="POST" action="/superadmin/plans/update" class="rounded-2xl bg-slate-50 dark:bg-[#1A2232] border border-slate-200/80 dark:border-slate-700/70 p-5 space-y-3">
-                        <input type="hidden" name="plan_code" value="<?= htmlspecialchars($code) ?>">
-                        <div class="flex items-center justify-between">
-                            <span class="px-2.5 py-1 rounded-lg bg-[#29B6F6]/15 text-[#0288D1] dark:text-[#29B6F6] text-xs font-extrabold uppercase"><?= htmlspecialchars($code) ?></span>
-                            <input type="text" name="badge" value="<?= htmlspecialchars((string) ($p['badge'] ?? '')) ?>" placeholder="Badge"
-                                   class="w-32 text-right rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-2.5 py-1 text-xs font-semibold">
-                        </div>
-
-                        <div>
-                            <label class="block text-[11px] font-bold text-slate-500 mb-1">Plan Display Name</label>
-                            <input type="text" name="name" required value="<?= htmlspecialchars((string) $p['name']) ?>"
-                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-sm font-bold">
-                        </div>
-
-                        <div class="grid grid-cols-2 gap-2.5">
-                            <div>
-                                <label class="block text-[11px] font-bold text-slate-500 mb-1">Monthly (TZS)</label>
-                                <input type="number" step="100" min="0" name="monthly_tzs" value="<?= (float) $p['monthly_tzs'] ?>"
-                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-bold">
-                            </div>
-                            <div>
-                                <label class="block text-[11px] font-bold text-slate-500 mb-1">Annual /mo (TZS)</label>
-                                <input type="number" step="100" min="0" name="annual_tzs" value="<?= (float) $p['annual_tzs'] ?>"
-                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-bold">
-                            </div>
-                            <div>
-                                <label class="block text-[11px] font-bold text-slate-500 mb-1">Monthly (KES)</label>
-                                <input type="number" step="50" min="0" name="monthly_kes" value="<?= (float) $p['monthly_kes'] ?>"
-                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-bold">
-                            </div>
-                            <div>
-                                <label class="block text-[11px] font-bold text-slate-500 mb-1">Annual /mo (KES)</label>
-                                <input type="number" step="50" min="0" name="annual_kes" value="<?= (float) $p['annual_kes'] ?>"
-                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-bold">
-                            </div>
-                            <div>
-                                <label class="block text-[11px] font-bold text-slate-500 mb-1">Monthly (USD)</label>
-                                <input type="number" step="1" min="0" name="monthly_usd" value="<?= (float) $p['monthly_usd'] ?>"
-                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-bold">
-                            </div>
-                            <div>
-                                <label class="block text-[11px] font-bold text-slate-500 mb-1">Annual /mo (USD)</label>
-                                <input type="number" step="1" min="0" name="annual_usd" value="<?= (float) $p['annual_usd'] ?>"
-                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-bold">
-                            </div>
-                        </div>
-
-                        <div class="grid grid-cols-3 gap-2">
-                            <div>
-                                <label class="block text-[10px] font-bold text-slate-500 mb-1">Max Phones</label>
-                                <input type="number" min="1" name="max_agents" value="<?= (int) $p['max_agents'] ?>"
-                                       class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-2.5 py-1.5 text-xs font-bold">
-                            </div>
-                            <div>
-                                <label class="block text-[10px] font-bold text-slate-500 mb-1">API Keys</label>
-                                <input type="number" min="1" name="max_api_keys" value="<?= (int) $p['max_api_keys'] ?>"
-                                       class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-2.5 py-1.5 text-xs font-bold">
-                            </div>
-                            <div>
-                                <label class="block text-[10px] font-bold text-slate-500 mb-1">Days Kept</label>
-                                <input type="number" min="7" name="retention_days" value="<?= (int) $p['retention_days'] ?>"
-                                       class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-2.5 py-1.5 text-xs font-bold">
-                            </div>
-                        </div>
-
-                        <div>
-                            <label class="block text-[11px] font-bold text-slate-500 mb-1">Tagline</label>
-                            <input type="text" name="tagline" value="<?= htmlspecialchars((string) $p['tagline']) ?>"
-                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs">
-                        </div>
-
-                        <button type="submit" class="w-full py-2 rounded-xl bg-[#29B6F6] hover:bg-[#0288D1] text-white text-xs font-extrabold shadow-sm transition">
-                            Save <?= htmlspecialchars((string) $p['name']) ?> Pricing
-                        </button>
-                    </form>
-                <?php endforeach; ?>
-            </div>
-        </div>
-
-        <!-- 2. Client Organizations — Activate / Deactivate & Plan Control -->
-        <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 space-y-4">
-            <div>
-                <h2 class="text-base font-extrabold text-[#1A1D21] dark:text-white">Client Accounts (Activate / Deactivate &amp; Plans)</h2>
-                <p class="text-xs text-slate-500 dark:text-slate-400">Deactivating a client organization immediately blocks portal login and Android sync until reactivated.</p>
+                <input type="text" oninput="filterSaTable('saAccountsTable', this.value)" placeholder="Search organization..."
+                       class="w-full sm:w-64 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2 text-xs">
             </div>
 
             <div class="overflow-x-auto">
-                <table class="w-full text-left border-collapse text-sm">
+                <table class="w-full text-left border-collapse text-sm" id="saAccountsTable">
                     <thead>
-                        <tr class="border-b border-slate-200 dark:border-slate-800 text-xs uppercase text-slate-400">
-                            <th class="py-3 px-2">Organization</th>
-                            <th class="py-3 px-2">Plan</th>
-                            <th class="py-3 px-2">Users</th>
-                            <th class="py-3 px-2">Phones (Paired / Slots)</th>
-                            <th class="py-3 px-2">Calls</th>
-                            <th class="py-3 px-2">Status</th>
-                            <th class="py-3 px-2">Action</th>
+                        <tr class="border-b border-[#E8EAED] dark:border-[#2D333E] text-xs text-[#5F6368] dark:text-slate-400">
+                            <th class="py-3 px-2 font-medium">Organization</th>
+                            <th class="py-3 px-2 font-medium">Plan</th>
+                            <th class="py-3 px-2 font-medium">Users</th>
+                            <th class="py-3 px-2 font-medium">Phones</th>
+                            <th class="py-3 px-2 font-medium">Calls</th>
+                            <th class="py-3 px-2 font-medium">Status</th>
+                            <th class="py-3 px-2 font-medium text-right">Action</th>
                         </tr>
                     </thead>
-                    <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                    <tbody class="divide-y divide-[#F1F3F4] dark:divide-[#2D333E]">
                         <?php foreach ($allTenants as $t):
                             $isOwn = ((int) $t['id'] === (int) $currentUser['tenant_id']);
                             $tActive = ((int) $t['is_active'] === 1);
+                            $rowSearch = strtolower($t['name'] . ' ' . $t['slug'] . ' ' . ($t['plan_code'] ?? ''));
                         ?>
-                            <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                                <td class="py-3 px-2">
-                                    <p class="font-bold text-[#1A1D21] dark:text-white">
-                                        <?= htmlspecialchars((string) $t['name']) ?>
-                                        <?php if ($isOwn): ?>
-                                            <span class="ml-1.5 px-2 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] text-[10px] font-bold">YOUR WORKSPACE</span>
-                                        <?php endif; ?>
-                                    </p>
-                                    <p class="text-xs text-slate-500">ID #<?= (int) $t['id'] ?> • <?= htmlspecialchars((string) $t['slug']) ?> • <?= htmlspecialchars((string) ($t['currency'] ?? 'TZS')) ?></p>
+                            <tr class="sa-filter-row hover:bg-[#F8F9FA] dark:hover:bg-white/[0.02]" data-search="<?= htmlspecialchars($rowSearch) ?>">
+                                <td class="py-3.5 px-2">
+                                    <p class="font-medium text-[#202124] dark:text-white"><?= htmlspecialchars((string) $t['name']) ?></p>
+                                    <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars((string) $t['slug']) ?> • <?= htmlspecialchars((string) ($t['currency'] ?? 'TZS')) ?></p>
                                 </td>
-                                <td class="py-3 px-2">
-                                    <form method="POST" action="/superadmin/tenants/plan" class="flex items-center gap-1.5">
+                                <td class="py-3.5 px-2">
+                                    <form method="POST" action="/superadmin/tenants/plan">
                                         <input type="hidden" name="tenant_id" value="<?= (int) $t['id'] ?>">
-                                        <select name="plan_code" onchange="this.form.submit()" class="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-2.5 py-1 text-xs font-bold uppercase">
+                                        <select name="plan_code" onchange="this.form.submit()" class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2.5 py-1 text-xs font-medium">
                                             <?php foreach ($plans as $pCode => $pItem): ?>
-                                                <option value="<?= htmlspecialchars($pCode) ?>" <?= ($t['plan_code'] ?? 'growth') === $pCode ? 'selected' : '' ?>><?= htmlspecialchars($pItem['name']) ?></option>
+                                                <option value="<?= htmlspecialchars($pCode) ?>" <?= ($t['plan_code'] ?? 'growth') === $pCode ? 'selected' : '' ?>><?= htmlspecialchars((string) $pItem['name']) ?></option>
                                             <?php endforeach; ?>
                                         </select>
                                     </form>
                                 </td>
-                                <td class="py-3 px-2 text-xs font-bold"><?= (int) $t['users_count'] ?></td>
-                                <td class="py-3 px-2 text-xs font-bold text-[#F47F16]"><?= (int) $t['paired_phones_count'] ?> / <?= (int) $t['agents_count'] ?></td>
-                                <td class="py-3 px-2 text-xs font-bold"><?= number_format((int) $t['calls_count']) ?></td>
-                                <td class="py-3 px-2 text-xs font-extrabold">
-                                    <?= $tActive
-                                        ? '<span class="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">ACTIVE</span>'
-                                        : '<span class="px-2.5 py-1 rounded-full bg-rose-500/15 text-rose-500">DEACTIVATED</span>' ?>
+                                <td class="py-3.5 px-2 text-xs text-[#202124] dark:text-slate-200"><?= (int) $t['users_count'] ?></td>
+                                <td class="py-3.5 px-2 text-xs text-[#202124] dark:text-slate-200"><?= (int) $t['paired_phones_count'] ?> / <?= (int) $t['agents_count'] ?></td>
+                                <td class="py-3.5 px-2 text-xs text-[#5F6368] dark:text-slate-400"><?= number_format((int) $t['calls_count']) ?></td>
+                                <td class="py-3.5 px-2 text-xs font-medium">
+                                    <span class="inline-flex items-center gap-1.5 <?= $tActive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400' ?>">
+                                        <span class="w-1.5 h-1.5 rounded-full <?= $tActive ? 'bg-emerald-500' : 'bg-rose-500' ?>"></span>
+                                        <?= $tActive ? 'Active' : 'Suspended' ?>
+                                    </span>
                                 </td>
-                                <td class="py-3 px-2 text-xs">
+                                <td class="py-3.5 px-2 text-xs text-right">
                                     <?php if (!$isOwn): ?>
-                                        <form method="POST" action="/superadmin/tenants/toggle">
+                                        <form method="POST" action="/superadmin/tenants/toggle" class="inline">
                                             <input type="hidden" name="tenant_id" value="<?= (int) $t['id'] ?>">
-                                            <button type="submit" class="px-3 py-1.5 rounded-lg font-bold transition <?= $tActive
-                                                ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white'
-                                                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500 hover:text-white' ?>">
+                                            <button type="submit" class="px-3 py-1.5 rounded-lg border text-xs font-medium transition <?= $tActive
+                                                ? 'border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10'
+                                                : 'border-emerald-200 dark:border-emerald-500/30 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10' ?>">
                                                 <?= $tActive ? 'Deactivate' : 'Activate' ?>
                                             </button>
                                         </form>
                                     <?php else: ?>
-                                        <span class="text-slate-400">Protected</span>
+                                        <span class="text-[#5F6368] dark:text-slate-500">Primary</span>
                                     <?php endif; ?>
                                 </td>
                             </tr>
@@ -470,82 +542,75 @@ function renderOasisSuperAdminTab(PortalEngine $engine, array $currentUser, arra
             </div>
         </div>
 
-        <!-- 3. Client Users & Password Reset Manager -->
-        <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 space-y-4">
+    <?php elseif ($section === 'sa_users'): ?>
+        <!-- SUPER ADMIN USERS & PASSWORD RESET -->
+        <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 space-y-5">
             <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                    <h2 class="text-base font-extrabold text-[#1A1D21] dark:text-white">Client Users &amp; Password Reset</h2>
-                    <p class="text-xs text-slate-500 dark:text-slate-400">Enter a custom new password or leave blank to auto-generate a secure temporary password for any client.</p>
+                    <h2 class="text-base font-semibold text-[#202124] dark:text-white">System Users &amp; Password Reset</h2>
+                    <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-0.5">Type a custom password or leave blank to generate a temporary password.</p>
                 </div>
-                <input type="text" id="saUserSearch" oninput="filterSaUsers(this.value)" placeholder="Filter by client name, email, or org..."
-                       class="w-full sm:w-72 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2 text-xs">
+                <input type="text" oninput="filterSaTable('saUsersTable', this.value)" placeholder="Search name, email, or organization..."
+                       class="w-full sm:w-72 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2 text-xs">
             </div>
 
             <div class="overflow-x-auto">
                 <table class="w-full text-left border-collapse text-sm" id="saUsersTable">
                     <thead>
-                        <tr class="border-b border-slate-200 dark:border-slate-800 text-xs uppercase text-slate-400">
-                            <th class="py-3 px-2">User &amp; Organization</th>
-                            <th class="py-3 px-2">Role / Status</th>
-                            <th class="py-3 px-2">Reset Client Password</th>
-                            <th class="py-3 px-2">Access Control</th>
+                        <tr class="border-b border-[#E8EAED] dark:border-[#2D333E] text-xs text-[#5F6368] dark:text-slate-400">
+                            <th class="py-3 px-2 font-medium">User</th>
+                            <th class="py-3 px-2 font-medium">Organization</th>
+                            <th class="py-3 px-2 font-medium">Reset Password</th>
+                            <th class="py-3 px-2 font-medium text-right">Access</th>
                         </tr>
                     </thead>
-                    <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                    <tbody class="divide-y divide-[#F1F3F4] dark:divide-[#2D333E]">
                         <?php foreach ($allUsers as $u):
                             $isSelf = ((int) $u['id'] === (int) $currentUser['id']);
                             $uActive = ((int) $u['is_active'] === 1);
                             $uSuper = ((int) $u['is_super_admin'] === 1);
                             $searchStr = strtolower($u['name'] . ' ' . $u['email'] . ' ' . $u['tenant_name']);
                         ?>
-                            <tr class="sa-user-row hover:bg-slate-50 dark:hover:bg-slate-800/40" data-search="<?= htmlspecialchars($searchStr) ?>">
-                                <td class="py-3 px-2">
-                                    <p class="font-bold text-[#1A1D21] dark:text-white">
+                            <tr class="sa-filter-row hover:bg-[#F8F9FA] dark:hover:bg-white/[0.02]" data-search="<?= htmlspecialchars($searchStr) ?>">
+                                <td class="py-3.5 px-2">
+                                    <p class="font-medium text-[#202124] dark:text-white">
                                         <?= htmlspecialchars((string) $u['name']) ?>
                                         <?php if ($uSuper): ?>
-                                            <span class="ml-1 px-1.5 py-0.5 rounded bg-orange-500/20 text-[#F47F16] text-[10px] font-extrabold">SUPER ADMIN</span>
+                                            <span class="ml-1.5 text-[11px] font-medium text-[#1A73E8] dark:text-[#38BDF8]">• Super Admin</span>
                                         <?php endif; ?>
                                     </p>
-                                    <p class="text-xs text-slate-500"><?= htmlspecialchars((string) $u['email']) ?></p>
-                                    <p class="text-[11px] font-semibold text-[#0288D1] dark:text-[#29B6F6]"><?= htmlspecialchars((string) $u['tenant_name']) ?></p>
+                                    <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars((string) $u['email']) ?></p>
                                 </td>
-                                <td class="py-3 px-2 text-xs">
-                                    <span class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-bold uppercase"><?= htmlspecialchars((string) $u['role']) ?></span>
-                                    <div class="mt-1 font-bold <?= $uActive ? 'text-emerald-500' : 'text-rose-500' ?>">
-                                        <?= $uActive ? 'Active' : 'Disabled' ?>
-                                    </div>
-                                    <div class="text-[10px] text-slate-400">Last login: <?= htmlspecialchars((string) ($u['last_login_at'] ?: 'Never')) ?></div>
+                                <td class="py-3.5 px-2 text-xs">
+                                    <p class="font-medium text-[#202124] dark:text-slate-200"><?= htmlspecialchars((string) $u['tenant_name']) ?></p>
+                                    <p class="text-[#5F6368] dark:text-slate-400"><?= ucfirst((string) $u['role']) ?> • <?= $uActive ? 'Active' : 'Disabled' ?></p>
                                 </td>
-                                <td class="py-3 px-2">
+                                <td class="py-3.5 px-2">
                                     <form method="POST" action="/superadmin/users/reset-password" class="flex flex-wrap items-center gap-2">
                                         <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
-                                        <input type="text" name="new_password" placeholder="New password (blank = auto)" minlength="6"
-                                               class="w-48 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-2.5 py-1.5 text-xs">
-                                        <button type="submit" class="px-3 py-1.5 rounded-lg bg-[#F47F16] hover:bg-orange-600 text-white text-xs font-bold transition whitespace-nowrap">
-                                            Reset Password
-                                        </button>
+                                        <input type="text" name="new_password" placeholder="Blank = auto-generate" minlength="6"
+                                               class="w-44 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs">
+                                        <button type="submit" class="px-3 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-medium transition">Reset</button>
                                     </form>
                                 </td>
-                                <td class="py-3 px-2 text-xs">
+                                <td class="py-3.5 px-2 text-xs text-right">
                                     <?php if (!$isSelf): ?>
-                                        <div class="flex flex-wrap items-center gap-1.5">
+                                        <div class="inline-flex items-center gap-1.5">
                                             <form method="POST" action="/superadmin/users/toggle-active">
                                                 <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
-                                                <button type="submit" class="px-2.5 py-1.5 rounded-lg font-bold transition <?= $uActive
-                                                    ? 'bg-rose-500/15 text-rose-500 hover:bg-rose-500 hover:text-white'
-                                                    : 'bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500 hover:text-white' ?>">
+                                                <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] text-xs font-medium hover:bg-[#F1F3F4] dark:hover:bg-slate-800 transition">
                                                     <?= $uActive ? 'Disable' : 'Enable' ?>
                                                 </button>
                                             </form>
                                             <form method="POST" action="/superadmin/users/toggle-superadmin">
                                                 <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
-                                                <button type="submit" class="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-[#29B6F6] hover:text-white text-slate-600 dark:text-slate-300 font-bold transition">
-                                                    <?= $uSuper ? 'Remove SA' : 'Make SA' ?>
+                                                <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] text-xs font-medium hover:bg-[#F1F3F4] dark:hover:bg-slate-800 transition">
+                                                    <?= $uSuper ? 'Remove Admin' : 'Make Admin' ?>
                                                 </button>
                                             </form>
                                         </div>
                                     <?php else: ?>
-                                        <span class="text-slate-400">Current Session</span>
+                                        <span class="text-[#5F6368] dark:text-slate-500">You</span>
                                     <?php endif; ?>
                                 </td>
                             </tr>
@@ -554,12 +619,92 @@ function renderOasisSuperAdminTab(PortalEngine $engine, array $currentUser, arra
                 </table>
             </div>
         </div>
-    </div>
+
+    <?php else: ?>
+        <!-- SUPER ADMIN PLANS & PRICING -->
+        <div class="space-y-4">
+            <div>
+                <h2 class="text-base font-semibold text-[#202124] dark:text-white">Subscription Plans &amp; Pricing</h2>
+                <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-0.5">Updates take effect immediately on every client's Billing page and phone limits.</p>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                <?php foreach ($plans as $code => $p): ?>
+                    <form method="POST" action="/superadmin/plans/update" class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5 space-y-3.5">
+                        <input type="hidden" name="plan_code" value="<?= htmlspecialchars($code) ?>">
+                        <input type="hidden" name="badge" value="<?= htmlspecialchars((string) ($p['badge'] ?? '')) ?>">
+                        <input type="hidden" name="tagline" value="<?= htmlspecialchars((string) ($p['tagline'] ?? '')) ?>">
+
+                        <div class="flex items-center justify-between pb-3 border-b border-[#F1F3F4] dark:border-[#2D333E]">
+                            <input type="text" name="name" required value="<?= htmlspecialchars((string) $p['name']) ?>"
+                                   class="text-base font-semibold text-[#202124] dark:text-white bg-transparent border-0 p-0 focus:outline-none">
+                            <span class="text-xs text-[#5F6368] dark:text-slate-400 uppercase"><?= htmlspecialchars($code) ?></span>
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">Monthly (TZS)</label>
+                                <input type="number" step="100" min="0" name="monthly_tzs" value="<?= (float) $p['monthly_tzs'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-1.5 text-sm font-medium">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">Annual /mo (TZS)</label>
+                                <input type="number" step="100" min="0" name="annual_tzs" value="<?= (float) $p['annual_tzs'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-1.5 text-sm font-medium">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">Monthly (KES)</label>
+                                <input type="number" step="50" min="0" name="monthly_kes" value="<?= (float) $p['monthly_kes'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-1.5 text-sm font-medium">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">Annual /mo (KES)</label>
+                                <input type="number" step="50" min="0" name="annual_kes" value="<?= (float) $p['annual_kes'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-1.5 text-sm font-medium">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">Monthly (USD)</label>
+                                <input type="number" step="1" min="0" name="monthly_usd" value="<?= (float) $p['monthly_usd'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-1.5 text-sm font-medium">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">Annual /mo (USD)</label>
+                                <input type="number" step="1" min="0" name="annual_usd" value="<?= (float) $p['annual_usd'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-1.5 text-sm font-medium">
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-3 gap-2 pt-1">
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">Max Phones</label>
+                                <input type="number" min="1" name="max_agents" value="<?= (int) $p['max_agents'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs font-medium">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">API Keys</label>
+                                <input type="number" min="1" name="max_api_keys" value="<?= (int) $p['max_api_keys'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs font-medium">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-medium text-[#5F6368] mb-1">Days Kept</label>
+                                <input type="number" min="7" name="retention_days" value="<?= (int) $p['retention_days'] ?>"
+                                       class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs font-medium">
+                            </div>
+                        </div>
+
+                        <button type="submit" class="w-full py-2 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-medium transition">
+                            Save changes
+                        </button>
+                    </form>
+                <?php endforeach; ?>
+            </div>
+        </div>
+    <?php endif; ?>
 
     <script>
-        function filterSaUsers(q) {
+        function filterSaTable(tableId, q) {
             const needle = String(q || '').toLowerCase().trim();
-            document.querySelectorAll('#saUsersTable .sa-user-row').forEach(row => {
+            document.querySelectorAll('#' + tableId + ' .sa-filter-row').forEach(row => {
                 const hay = row.getAttribute('data-search') || '';
                 row.style.display = (needle === '' || hay.includes(needle)) ? '' : 'none';
             });
