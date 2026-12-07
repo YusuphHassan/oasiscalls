@@ -14,6 +14,7 @@ require_once __DIR__ . '/legal_pages.php';
 require_once __DIR__ . '/ios_dialer.php';
 require_once __DIR__ . '/landing_page.php';
 require_once __DIR__ . '/targets_redirect.php';
+require_once __DIR__ . '/analytics_reports.php';
 
 use CallsCloudStandalone\PortalEngine;
 
@@ -79,8 +80,42 @@ $now = gmdate('Y-m-d H:i:s');
 $plans = $engine->getActiveSubscriptionPlans();
 
 // =========================================================================
-// Web Portal Interactive Actions (POST / Download)
+// Web Portal Interactive Actions (POST / Download / Audio Playback)
 // =========================================================================
+
+// Tenant-scoped authenticated Call Recording audio streaming (GET /recordings/{id})
+if ($method === 'GET' && preg_match('#^/recordings/(\d+)$#', $uri, $recMatch)) {
+    $callRecId = (int) $recMatch[1];
+    $recStmt = $pdo->prepare("SELECT id, sync_hash FROM call_logs WHERE id = ? AND tenant_id = ? LIMIT 1");
+    $recStmt->execute([$callRecId, $tenantId]);
+    $recRow = $recStmt->fetch();
+    if ($recRow) {
+        $dir = dirname($engine->dbPath) . DIRECTORY_SEPARATOR . 'recordings' . DIRECTORY_SEPARATOR . 'tenant_' . $tenantId;
+        $matches = glob($dir . DIRECTORY_SEPARATOR . 'rec_' . $callRecId . '_*.*');
+        if (!empty($matches) && is_file($matches[0])) {
+            $filePath = $matches[0];
+            $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+            $audioMime = match ($ext) {
+                'mp3' => 'audio/mpeg',
+                'wav' => 'audio/wav',
+                'ogg' => 'audio/ogg',
+                'amr' => 'audio/amr',
+                '3gp' => 'audio/3gpp',
+                'aac' => 'audio/aac',
+                default => 'audio/mp4',
+            };
+            header('Content-Type: ' . $audioMime);
+            header('Content-Length: ' . filesize($filePath));
+            header('Content-Disposition: inline; filename="oasis_call_' . $callRecId . '.' . $ext . '"');
+            header('Cache-Control: private, max-age=3600');
+            readfile($filePath);
+            exit;
+        }
+    }
+    http_response_code(404);
+    echo 'Recording not found.';
+    exit;
+}
 
 if ($method === 'GET' && ($uri === '/reports/export-csv' || $uri === '/reports/export-pdf')) {
     $expRange = trim((string) ($_GET['range'] ?? 'all'));
@@ -821,6 +856,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                 } else {
                     $nav = [
                         ['tab' => 'summary', 'label' => 'Overview', 'badge' => null, 'icon' => '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>'],
+                        ['tab' => 'analytics', 'label' => 'Analytics & Insights', 'badge' => null, 'icon' => '<path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7" rx="0.5"/><rect x="12" y="6" width="3" height="11" rx="0.5"/><rect x="17" y="13" width="3" height="4" rx="0.5"/>'],
                         ['tab' => 'reports', 'label' => 'Call Reports', 'badge' => count($allCalls), 'icon' => '<path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>'],
                         ['tab' => 'missed', 'label' => 'Missed Calls', 'badge' => $unattendedMissedCount, 'badge_danger' => true, 'icon' => '<path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07"/><line x1="22" y1="2" x2="2" y2="22"/>'],
                         ['tab' => 'agents', 'label' => 'Connected Phones', 'badge' => $pairedDevicesCount, 'icon' => '<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>'],
@@ -909,6 +945,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         'sa_users' => 'Users & Passwords',
                         'sa_plans' => 'Plans & Pricing',
                         'ios_dialer' => 'iPhone Dialer',
+                        'analytics' => 'Analytics, Target vs Actual & Insights',
                         'reports' => 'Call Reports',
                         'missed' => 'Missed Calls',
                         'leads' => 'Leads & Dialer',
@@ -1110,11 +1147,11 @@ foreach ($rtStmt->fetchAll() as $rr) {
                     </a>
                 </div>
 
-                <!-- 3b. Daily & Monthly Call Targets Progress (Calls + Talk Duration) -->
+                <!-- 3b. Daily, Weekly & Monthly Call Targets Progress (Calls + Talk Duration) -->
                 <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5">
                     <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
                         <div>
-                            <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Daily &amp; Monthly Targets</h2>
+                            <h2 class="text-sm font-semibold text-[#202124] dark:text-white">Daily, Weekly &amp; Monthly Targets</h2>
                             <p class="text-xs text-[#5F6368] dark:text-slate-400">Live progress for number of calls and call duration</p>
                         </div>
                         <div class="flex items-center gap-3">
@@ -1124,53 +1161,28 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                     Auto-redirect active
                                 </a>
                             <?php endif; ?>
-                            <a href="/?tab=targets" class="text-xs font-medium text-[#1A73E8] dark:text-[#8AB4F8] hover:underline">
-                                <?= $targetsSummary['has_any_target'] ? 'Edit targets & redirect' : 'Set targets & redirect' ?>
+                            <a href="/?tab=analytics" class="text-xs font-medium text-[#1A73E8] dark:text-[#8AB4F8] hover:underline">Target vs Actual &rarr;</a>
+                            <a href="/?tab=targets" class="text-xs font-medium text-[#5F6368] dark:text-slate-300 hover:underline">
+                                <?= $targetsSummary['has_any_target'] ? 'Edit' : 'Set targets' ?>
                             </a>
                         </div>
                     </div>
 
                     <?php if (!$targetsSummary['has_any_target']): ?>
                         <div class="rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-dashed border-[#DADCE0] dark:border-[#2D333E] p-4 flex flex-wrap items-center justify-between gap-3">
-                            <p class="text-xs text-[#5F6368] dark:text-slate-400">No daily or monthly call targets set yet. Set call count &amp; talk-time goals per day and per month to track team performance live.</p>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400">No daily, weekly, or monthly call targets set yet. Set call count &amp; talk-time goals to track team performance live.</p>
                             <a href="/?tab=targets" class="px-3.5 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-medium transition shrink-0">Configure Targets</a>
                         </div>
                     <?php else: ?>
-                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                             <?php
                             $targetBars = [
-                                [
-                                    'label' => 'Today Calls',
-                                    'actual' => (int) $targetsSummary['today_calls'],
-                                    'target' => (int) $targetsSummary['daily_calls_target'],
-                                    'unit' => 'calls',
-                                    'pct' => (int) $targetsSummary['daily_calls_pct'],
-                                    'color' => 'bg-[#1A73E8]',
-                                ],
-                                [
-                                    'label' => 'Today Duration',
-                                    'actual' => (int) $targetsSummary['today_mins'],
-                                    'target' => (int) $targetsSummary['daily_duration_target_mins'],
-                                    'unit' => 'min',
-                                    'pct' => (int) $targetsSummary['daily_duration_pct'],
-                                    'color' => 'bg-emerald-500',
-                                ],
-                                [
-                                    'label' => 'Month Calls',
-                                    'actual' => (int) $targetsSummary['month_calls'],
-                                    'target' => (int) $targetsSummary['monthly_calls_target'],
-                                    'unit' => 'calls',
-                                    'pct' => (int) $targetsSummary['monthly_calls_pct'],
-                                    'color' => 'bg-[#F47F16]',
-                                ],
-                                [
-                                    'label' => 'Month Duration',
-                                    'actual' => (int) $targetsSummary['month_mins'],
-                                    'target' => (int) $targetsSummary['monthly_duration_target_mins'],
-                                    'unit' => 'min',
-                                    'pct' => (int) $targetsSummary['monthly_duration_pct'],
-                                    'color' => 'bg-indigo-500',
-                                ],
+                                ['label' => 'Today Calls', 'actual' => (int) $targetsSummary['today_calls'], 'target' => (int) $targetsSummary['daily_calls_target'], 'unit' => 'calls', 'pct' => (int) $targetsSummary['daily_calls_pct'], 'color' => 'bg-[#1A73E8]'],
+                                ['label' => 'Today Duration', 'actual' => (int) $targetsSummary['today_mins'], 'target' => (int) $targetsSummary['daily_duration_target_mins'], 'unit' => 'min', 'pct' => (int) $targetsSummary['daily_duration_pct'], 'color' => 'bg-emerald-500'],
+                                ['label' => 'Week Calls', 'actual' => (int) $targetsSummary['week_calls'], 'target' => (int) $targetsSummary['weekly_calls_target'], 'unit' => 'calls', 'pct' => (int) $targetsSummary['weekly_calls_pct'], 'color' => 'bg-sky-500'],
+                                ['label' => 'Week Duration', 'actual' => (int) $targetsSummary['week_mins'], 'target' => (int) $targetsSummary['weekly_duration_target_mins'], 'unit' => 'min', 'pct' => (int) $targetsSummary['weekly_duration_pct'], 'color' => 'bg-teal-500'],
+                                ['label' => 'Month Calls', 'actual' => (int) $targetsSummary['month_calls'], 'target' => (int) $targetsSummary['monthly_calls_target'], 'unit' => 'calls', 'pct' => (int) $targetsSummary['monthly_calls_pct'], 'color' => 'bg-[#F47F16]'],
+                                ['label' => 'Month Duration', 'actual' => (int) $targetsSummary['month_mins'], 'target' => (int) $targetsSummary['monthly_duration_target_mins'], 'unit' => 'min', 'pct' => (int) $targetsSummary['monthly_duration_pct'], 'color' => 'bg-indigo-500'],
                             ];
                             foreach ($targetBars as $tb):
                                 $barColor = $tb['pct'] >= 100 ? 'bg-emerald-500' : $tb['color'];
@@ -1603,6 +1615,11 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                                 <?php if (!empty($call['note'])): ?>
                                                     <p class="text-slate-500 dark:text-slate-400 mt-0.5"><?= htmlspecialchars($call['note']) ?></p>
                                                 <?php endif; ?>
+                                                <?php if (!empty($call['cloud_recording_url']) && strpos((string) $call['cloud_recording_url'], '/recordings/') === 0): ?>
+                                                    <div class="mt-1.5">
+                                                        <audio controls preload="none" src="<?= htmlspecialchars((string) $call['cloud_recording_url']) ?>" class="h-8 max-w-[210px]"></audio>
+                                                    </div>
+                                                <?php endif; ?>
                                             </td>
                                             <td class="py-3 px-3 text-xs font-bold whitespace-nowrap">
                                                 <?= (int) $call['is_resolved'] === 1 ? '<span class="text-emerald-500">Resolved</span>' : '<span class="text-rose-500">Never Attended</span>' ?>
@@ -1905,6 +1922,9 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         </div>
                     </div>
                 </div>
+
+            <?php elseif ($activeTab === 'analytics'): ?>
+                <?php renderOasisAnalyticsTab($pdo, $tenant, $agents, $allCalls, trim((string) ($_GET['month'] ?? date('Y-m'))), $agentFilterId); ?>
 
             <?php elseif ($activeTab === 'targets'): ?>
                 <?php renderOasisTargetsAndRedirectTab($pdo, $tenant, $agents, $targetsSummary, $csrfToken); ?>
@@ -2334,6 +2354,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
             <div class="grid grid-cols-2 gap-2.5 text-xs font-bold">
                 <a href="/?tab=leads" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Leads &amp; Dialer CRM</a>
                 <a href="/?tab=agents" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Connected Phones</a>
+                <a href="/?tab=analytics" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Analytics &amp; Insights</a>
                 <a href="/?tab=targets" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Targets &amp; Redirect</a>
                 <a href="/?tab=api" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">ERP / Ops API</a>
                 <a href="/?tab=billing" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Subscription Plans</a>

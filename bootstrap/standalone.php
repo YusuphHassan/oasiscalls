@@ -185,16 +185,35 @@ class PortalEngine
         $this->ensureColumn('subscription_invoices', 'currency', "TEXT DEFAULT 'TZS'");
         $this->ensureColumn('subscription_invoices', 'amount_local', 'REAL DEFAULT 0');
 
-        // Daily & Monthly Call Targets (Organization default + Per-Phone / Agent overrides)
+        // Daily, Weekly & Monthly Call Targets (Organization default + Per-Phone / Agent overrides)
         $this->ensureColumn('tenants', 'daily_calls_target', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('tenants', 'daily_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('tenants', 'weekly_calls_target', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('tenants', 'weekly_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('tenants', 'monthly_calls_target', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('tenants', 'monthly_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
 
         $this->ensureColumn('agents', 'daily_calls_target', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('agents', 'daily_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('agents', 'weekly_calls_target', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('agents', 'weekly_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('agents', 'monthly_calls_target', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('agents', 'monthly_duration_target_mins', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('agents', 'last_nightly_backup_at', 'TEXT');
+
+        // Nightly 2:00 AM Permanent Call Log Backup Audit Table (Anti-Deletion Archive)
+        $this->pdo->exec("
+            CREATE TABLE IF NOT EXISTS call_backups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                agent_id INTEGER NOT NULL,
+                backup_type TEXT NOT NULL DEFAULT 'NIGHTLY_2AM',
+                calls_uploaded INTEGER NOT NULL DEFAULT 0,
+                total_archived_calls INTEGER NOT NULL DEFAULT 0,
+                backed_up_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_backups_tenant ON call_backups(tenant_id, backed_up_at DESC);
+        ");
 
         // Scheduled Auto Call Redirect / Call Forwarding Rules
         $this->pdo->exec("
@@ -1092,8 +1111,21 @@ class PortalEngine
             ];
         }
 
-        $this->pdo->prepare("UPDATE agents SET last_sync_at = ?, updated_at = ? WHERE id = ?")
-            ->execute([$now, $now, $agentId]);
+        $backupType = strtoupper(trim((string) ($payload['backup_type'] ?? 'LIVE')));
+        if ($backupType === 'NIGHTLY_2AM') {
+            $this->pdo->prepare("UPDATE agents SET last_sync_at = ?, last_nightly_backup_at = ?, updated_at = ? WHERE id = ?")
+                ->execute([$now, $now, $now, $agentId]);
+            $cntStmt = $this->pdo->prepare("SELECT COUNT(*) FROM call_logs WHERE tenant_id = ? AND agent_id = ?");
+            $cntStmt->execute([$tenantId, $agentId]);
+            $totalArchived = (int) $cntStmt->fetchColumn();
+            $this->pdo->prepare("
+                INSERT INTO call_backups (tenant_id, agent_id, backup_type, calls_uploaded, total_archived_calls, backed_up_at)
+                VALUES (?, ?, 'NIGHTLY_2AM', ?, ?, ?)
+            ")->execute([$tenantId, $agentId, count($syncedHashes), $totalArchived, $now]);
+        } else {
+            $this->pdo->prepare("UPDATE agents SET last_sync_at = ?, updated_at = ? WHERE id = ?")
+                ->execute([$now, $now, $agentId]);
+        }
 
         if (!empty($syncedItemsForWebhook)) {
             $this->dispatchWebhooks($tenantId, 'call.synced', [
@@ -1136,6 +1168,57 @@ class PortalEngine
         return [200, [
             'status' => 'ok',
             'leads' => $leads,
+        ]];
+    }
+
+    /**
+     * Permanently archives a matched call recording audio file uploaded by a paired Android phone.
+     * Validates extension whitelist & 25MB limit and attaches tenant-scoped playback URL to call_logs.
+     */
+    public function apiUploadRecording(array $agent, string $syncHash, string $originalName, string $binaryBytes): array
+    {
+        $tenantId = (int) $agent['tenant_id'];
+        $cleanHash = trim($syncHash);
+        if ($cleanHash === '' || $binaryBytes === '') {
+            return [422, ['status' => 'error', 'message' => 'sync_hash and audio payload are required.']];
+        }
+        if (strlen($binaryBytes) > 25 * 1024 * 1024) {
+            return [413, ['status' => 'error', 'message' => 'Recording file exceeds 25 MB limit.']];
+        }
+
+        $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+        $allowedExt = ['m4a', 'mp3', 'amr', 'aac', 'wav', 'ogg', '3gp'];
+        if (!in_array($ext, $allowedExt, true)) {
+            $ext = 'm4a';
+        }
+
+        $stmt = $this->pdo->prepare("SELECT id, sync_hash FROM call_logs WHERE tenant_id = ? AND (sync_hash = ? OR sync_hash = ?) LIMIT 1");
+        $stmt->execute([$tenantId, $cleanHash, 't' . $tenantId . '_' . $cleanHash]);
+        $callRow = $stmt->fetch();
+        if (!$callRow) {
+            return [404, ['status' => 'error', 'message' => 'Matching call record not found for this tenant.']];
+        }
+
+        $storageRoot = dirname($this->dbPath) . DIRECTORY_SEPARATOR . 'recordings' . DIRECTORY_SEPARATOR . 'tenant_' . $tenantId;
+        if (!is_dir($storageRoot)) {
+            mkdir($storageRoot, 0775, true);
+        }
+
+        $safeFileName = 'rec_' . (int) $callRow['id'] . '_' . substr(hash('sha256', $cleanHash . $tenantId), 0, 12) . '.' . $ext;
+        $fullPath = $storageRoot . DIRECTORY_SEPARATOR . $safeFileName;
+        if (file_put_contents($fullPath, $binaryBytes) === false) {
+            return [500, ['status' => 'error', 'message' => 'Failed to store recording file on server.']];
+        }
+
+        $playbackUrl = '/recordings/' . (int) $callRow['id'];
+        $this->pdo->prepare("UPDATE call_logs SET cloud_recording_url = ?, updated_at = ? WHERE id = ? AND tenant_id = ?")
+            ->execute([$playbackUrl, gmdate('Y-m-d H:i:s'), (int) $callRow['id'], $tenantId]);
+
+        return [200, [
+            'status' => 'ok',
+            'call_id' => (int) $callRow['id'],
+            'cloud_recording_url' => $playbackUrl,
+            'bytes' => strlen($binaryBytes),
         ]];
     }
 }

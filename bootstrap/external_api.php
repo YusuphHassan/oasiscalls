@@ -340,6 +340,25 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
         exit;
     }
 
+    if ($method === 'POST' && $uri === '/api/v1/calls/upload-recording') {
+        $syncHash = trim((string) ($_POST['sync_hash'] ?? $payload['sync_hash'] ?? ''));
+        $fileName = trim((string) ($_POST['filename'] ?? $payload['filename'] ?? 'recording.m4a'));
+        $binary = '';
+        if (!empty($_FILES['audio']['tmp_name']) && is_uploaded_file($_FILES['audio']['tmp_name'])) {
+            $binary = (string) file_get_contents($_FILES['audio']['tmp_name']);
+            if (!empty($_FILES['audio']['name'])) {
+                $fileName = (string) $_FILES['audio']['name'];
+            }
+        } elseif (!empty($payload['audio_base64'])) {
+            $decoded = base64_decode((string) $payload['audio_base64'], true);
+            $binary = is_string($decoded) ? $decoded : '';
+        }
+        [$status, $body] = $engine->apiUploadRecording($agent, $syncHash, $fileName, $binary);
+        http_response_code($status);
+        echo json_encode($body, JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
     if ($method === 'GET' && $uri === '/api/v1/agent/config') {
         $cfg = function_exists('oasisBuildAgentConfigPayload')
             ? oasisBuildAgentConfigPayload($engine->pdo, $agent)

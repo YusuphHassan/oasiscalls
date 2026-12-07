@@ -95,11 +95,15 @@ function oasisComputeTargetsSummary(array $tenant, array $agents, array $allCall
 {
     $todayStart = strtotime('today 00:00:00');
     $todayEnd = strtotime('today 23:59:59');
+    $weekStart = strtotime('monday this week 00:00:00');
+    $weekEnd = strtotime('sunday this week 23:59:59');
     $monthStart = strtotime(date('Y-m-01 00:00:00'));
     $monthEnd = strtotime(date('Y-m-t 23:59:59'));
 
     $teamTodayCalls = 0;
     $teamTodaySec = 0;
+    $teamWeekCalls = 0;
+    $teamWeekSec = 0;
     $teamMonthCalls = 0;
     $teamMonthSec = 0;
     $perAgent = [];
@@ -110,11 +114,16 @@ function oasisComputeTargetsSummary(array $tenant, array $agents, array $allCall
             'today_calls' => 0,
             'today_sec' => 0,
             'today_mins' => 0,
+            'week_calls' => 0,
+            'week_sec' => 0,
+            'week_mins' => 0,
             'month_calls' => 0,
             'month_sec' => 0,
             'month_mins' => 0,
             'daily_calls_target' => (int) ($ag['daily_calls_target'] ?? 0),
             'daily_duration_target_mins' => (int) ($ag['daily_duration_target_mins'] ?? 0),
+            'weekly_calls_target' => (int) ($ag['weekly_calls_target'] ?? 0),
+            'weekly_duration_target_mins' => (int) ($ag['weekly_duration_target_mins'] ?? 0),
             'monthly_calls_target' => (int) ($ag['monthly_calls_target'] ?? 0),
             'monthly_duration_target_mins' => (int) ($ag['monthly_duration_target_mins'] ?? 0),
         ];
@@ -134,6 +143,14 @@ function oasisComputeTargetsSummary(array $tenant, array $agents, array $allCall
                 $perAgent[$aid]['month_sec'] += $dur;
             }
         }
+        if ($sec >= $weekStart && $sec <= $weekEnd) {
+            $teamWeekCalls++;
+            $teamWeekSec += $dur;
+            if ($aid > 0 && isset($perAgent[$aid])) {
+                $perAgent[$aid]['week_calls']++;
+                $perAgent[$aid]['week_sec'] += $dur;
+            }
+        }
         if ($sec >= $todayStart && $sec <= $todayEnd) {
             $teamTodayCalls++;
             $teamTodaySec += $dur;
@@ -146,52 +163,52 @@ function oasisComputeTargetsSummary(array $tenant, array $agents, array $allCall
 
     $sumAgentDailyCalls = 0;
     $sumAgentDailyMins = 0;
+    $sumAgentWeeklyCalls = 0;
+    $sumAgentWeeklyMins = 0;
     $sumAgentMonthlyCalls = 0;
     $sumAgentMonthlyMins = 0;
     foreach ($perAgent as $aid => $row) {
         $perAgent[$aid]['today_mins'] = (int) round($row['today_sec'] / 60);
+        $perAgent[$aid]['week_mins'] = (int) round($row['week_sec'] / 60);
         $perAgent[$aid]['month_mins'] = (int) round($row['month_sec'] / 60);
         $sumAgentDailyCalls += $row['daily_calls_target'];
         $sumAgentDailyMins += $row['daily_duration_target_mins'];
+        $sumAgentWeeklyCalls += $row['weekly_calls_target'];
+        $sumAgentWeeklyMins += $row['weekly_duration_target_mins'];
         $sumAgentMonthlyCalls += $row['monthly_calls_target'];
         $sumAgentMonthlyMins += $row['monthly_duration_target_mins'];
     }
 
-    // Effective team target: explicit tenant target if set, otherwise sum of agent targets
-    $teamDailyCallsTarget = (int) ($tenant['daily_calls_target'] ?? 0);
-    $teamDailyMinsTarget = (int) ($tenant['daily_duration_target_mins'] ?? 0);
-    $teamMonthlyCallsTarget = (int) ($tenant['monthly_calls_target'] ?? 0);
-    $teamMonthlyMinsTarget = (int) ($tenant['monthly_duration_target_mins'] ?? 0);
-
-    if ($teamDailyCallsTarget <= 0 && $sumAgentDailyCalls > 0) {
-        $teamDailyCallsTarget = $sumAgentDailyCalls;
-    }
-    if ($teamDailyMinsTarget <= 0 && $sumAgentDailyMins > 0) {
-        $teamDailyMinsTarget = $sumAgentDailyMins;
-    }
-    if ($teamMonthlyCallsTarget <= 0 && $sumAgentMonthlyCalls > 0) {
-        $teamMonthlyCallsTarget = $sumAgentMonthlyCalls;
-    }
-    if ($teamMonthlyMinsTarget <= 0 && $sumAgentMonthlyMins > 0) {
-        $teamMonthlyMinsTarget = $sumAgentMonthlyMins;
-    }
+    $teamDailyCallsTarget = (int) ($tenant['daily_calls_target'] ?? 0) ?: $sumAgentDailyCalls;
+    $teamDailyMinsTarget = (int) ($tenant['daily_duration_target_mins'] ?? 0) ?: $sumAgentDailyMins;
+    $teamWeeklyCallsTarget = (int) ($tenant['weekly_calls_target'] ?? 0) ?: $sumAgentWeeklyCalls;
+    $teamWeeklyMinsTarget = (int) ($tenant['weekly_duration_target_mins'] ?? 0) ?: $sumAgentWeeklyMins;
+    $teamMonthlyCallsTarget = (int) ($tenant['monthly_calls_target'] ?? 0) ?: $sumAgentMonthlyCalls;
+    $teamMonthlyMinsTarget = (int) ($tenant['monthly_duration_target_mins'] ?? 0) ?: $sumAgentMonthlyMins;
 
     $pct = fn (int $actual, int $target): int => $target > 0 ? min(100, (int) round(($actual / $target) * 100)) : 0;
     $teamTodayMins = (int) round($teamTodaySec / 60);
+    $teamWeekMins = (int) round($teamWeekSec / 60);
     $teamMonthMins = (int) round($teamMonthSec / 60);
 
     return [
-        'has_any_target' => ($teamDailyCallsTarget > 0 || $teamDailyMinsTarget > 0 || $teamMonthlyCallsTarget > 0 || $teamMonthlyMinsTarget > 0),
+        'has_any_target' => ($teamDailyCallsTarget > 0 || $teamDailyMinsTarget > 0 || $teamWeeklyCallsTarget > 0 || $teamWeeklyMinsTarget > 0 || $teamMonthlyCallsTarget > 0 || $teamMonthlyMinsTarget > 0),
         'today_calls' => $teamTodayCalls,
         'today_mins' => $teamTodayMins,
+        'week_calls' => $teamWeekCalls,
+        'week_mins' => $teamWeekMins,
         'month_calls' => $teamMonthCalls,
         'month_mins' => $teamMonthMins,
         'daily_calls_target' => $teamDailyCallsTarget,
         'daily_duration_target_mins' => $teamDailyMinsTarget,
+        'weekly_calls_target' => $teamWeeklyCallsTarget,
+        'weekly_duration_target_mins' => $teamWeeklyMinsTarget,
         'monthly_calls_target' => $teamMonthlyCallsTarget,
         'monthly_duration_target_mins' => $teamMonthlyMinsTarget,
         'daily_calls_pct' => $pct($teamTodayCalls, $teamDailyCallsTarget),
         'daily_duration_pct' => $pct($teamTodayMins, $teamDailyMinsTarget),
+        'weekly_calls_pct' => $pct($teamWeekCalls, $teamWeeklyCallsTarget),
+        'weekly_duration_pct' => $pct($teamWeekMins, $teamWeeklyMinsTarget),
         'monthly_calls_pct' => $pct($teamMonthCalls, $teamMonthlyCallsTarget),
         'monthly_duration_pct' => $pct($teamMonthMins, $teamMonthlyMinsTarget),
         'per_agent' => $perAgent,
@@ -213,6 +230,8 @@ function oasisBuildAgentConfigPayload(PDO $pdo, array $agent): array
     // Resolve effective targets (agent target overrides tenant default if > 0)
     $dailyCalls = (int) ($agent['daily_calls_target'] ?? 0) ?: (int) ($tenant['daily_calls_target'] ?? 0);
     $dailyMins = (int) ($agent['daily_duration_target_mins'] ?? 0) ?: (int) ($tenant['daily_duration_target_mins'] ?? 0);
+    $weeklyCalls = (int) ($agent['weekly_calls_target'] ?? 0) ?: (int) ($tenant['weekly_calls_target'] ?? 0);
+    $weeklyMins = (int) ($agent['weekly_duration_target_mins'] ?? 0) ?: (int) ($tenant['weekly_duration_target_mins'] ?? 0);
     $monthlyCalls = (int) ($agent['monthly_calls_target'] ?? 0) ?: (int) ($tenant['monthly_calls_target'] ?? 0);
     $monthlyMins = (int) ($agent['monthly_duration_target_mins'] ?? 0) ?: (int) ($tenant['monthly_duration_target_mins'] ?? 0);
 
@@ -252,6 +271,8 @@ function oasisBuildAgentConfigPayload(PDO $pdo, array $agent): array
         'targets' => [
             'daily_calls_target' => $dailyCalls,
             'daily_duration_target_mins' => $dailyMins,
+            'weekly_calls_target' => $weeklyCalls,
+            'weekly_duration_target_mins' => $weeklyMins,
             'monthly_calls_target' => $monthlyCalls,
             'monthly_duration_target_mins' => $monthlyMins,
         ],
@@ -280,42 +301,48 @@ function handleOasisTargetsAndRedirectActions(PortalEngine $engine, int $tenantI
     $pdo = $engine->pdo;
     $now = gmdate('Y-m-d H:i:s');
 
-    // 1. Save Team (Workspace-wide) Daily & Monthly Targets
+    // 1. Save Team (Workspace-wide) Daily, Weekly & Monthly Targets
     if ($uri === '/targets/team') {
         $dailyCalls = max(0, (int) ($_POST['daily_calls_target'] ?? 0));
         $dailyMins = max(0, (int) ($_POST['daily_duration_target_mins'] ?? 0));
+        $weeklyCalls = max(0, (int) ($_POST['weekly_calls_target'] ?? 0));
+        $weeklyMins = max(0, (int) ($_POST['weekly_duration_target_mins'] ?? 0));
         $monthlyCalls = max(0, (int) ($_POST['monthly_calls_target'] ?? 0));
         $monthlyMins = max(0, (int) ($_POST['monthly_duration_target_mins'] ?? 0));
 
         $pdo->prepare("
             UPDATE tenants
             SET daily_calls_target = ?, daily_duration_target_mins = ?,
+                weekly_calls_target = ?, weekly_duration_target_mins = ?,
                 monthly_calls_target = ?, monthly_duration_target_mins = ?, updated_at = ?
             WHERE id = ?
-        ")->execute([$dailyCalls, $dailyMins, $monthlyCalls, $monthlyMins, $now, $tenantId]);
+        ")->execute([$dailyCalls, $dailyMins, $weeklyCalls, $weeklyMins, $monthlyCalls, $monthlyMins, $now, $tenantId]);
 
-        $_SESSION['flash_status'] = 'Saved daily & monthly team call targets.';
+        $_SESSION['flash_status'] = 'Saved daily, weekly & monthly team call targets.';
         header('Location: /?tab=targets');
         exit;
     }
 
-    // 2. Save Per-Phone / Per-Agent Daily & Monthly Targets
+    // 2. Save Per-Phone / Per-Agent Daily, Weekly & Monthly Targets
     if ($uri === '/targets/agent') {
         $agentId = (int) ($_POST['agent_id'] ?? 0);
         if ($agentId > 0) {
             $dailyCalls = max(0, (int) ($_POST['daily_calls_target'] ?? 0));
             $dailyMins = max(0, (int) ($_POST['daily_duration_target_mins'] ?? 0));
+            $weeklyCalls = max(0, (int) ($_POST['weekly_calls_target'] ?? 0));
+            $weeklyMins = max(0, (int) ($_POST['weekly_duration_target_mins'] ?? 0));
             $monthlyCalls = max(0, (int) ($_POST['monthly_calls_target'] ?? 0));
             $monthlyMins = max(0, (int) ($_POST['monthly_duration_target_mins'] ?? 0));
 
             $pdo->prepare("
                 UPDATE agents
                 SET daily_calls_target = ?, daily_duration_target_mins = ?,
+                    weekly_calls_target = ?, weekly_duration_target_mins = ?,
                     monthly_calls_target = ?, monthly_duration_target_mins = ?, updated_at = ?
                 WHERE id = ? AND tenant_id = ?
-            ")->execute([$dailyCalls, $dailyMins, $monthlyCalls, $monthlyMins, $now, $agentId, $tenantId]);
+            ")->execute([$dailyCalls, $dailyMins, $weeklyCalls, $weeklyMins, $monthlyCalls, $monthlyMins, $now, $agentId, $tenantId]);
 
-            $_SESSION['flash_status'] = 'Updated daily & monthly target for selected phone.';
+            $_SESSION['flash_status'] = 'Updated daily, weekly & monthly target for selected phone.';
         }
         header('Location: /?tab=targets');
         exit;
@@ -421,12 +448,15 @@ function renderOasisTargetsAndRedirectTab(
         <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 space-y-5">
             <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                    <h2 class="text-base font-semibold text-[#202124] dark:text-white">Call Targets (Per Day &amp; Per Month)</h2>
+                    <h2 class="text-base font-semibold text-[#202124] dark:text-white">Call Targets (Per Day, Per Week &amp; Per Month)</h2>
                     <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-0.5">Set target number of calls and talk duration (minutes) for your team or individually per phone.</p>
                 </div>
-                <span class="px-2.5 py-1 rounded-full bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-xs font-medium">
-                    Today: <?= (int) $targetsSummary['today_calls'] ?> calls • <?= (int) $targetsSummary['today_mins'] ?> min
-                </span>
+                <div class="flex items-center gap-2">
+                    <span class="px-2.5 py-1 rounded-full bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-xs font-medium">
+                        Week: <?= (int) $targetsSummary['week_calls'] ?> calls • <?= (int) $targetsSummary['week_mins'] ?> min
+                    </span>
+                    <a href="/?tab=analytics" class="px-3 py-1 rounded-lg bg-[#202124] dark:bg-white text-white dark:text-[#202124] text-xs font-medium">Target vs Actual Report &rarr;</a>
+                </div>
             </div>
 
             <!-- Team Default Target Form -->
@@ -436,15 +466,25 @@ function renderOasisTargetsAndRedirectTab(
                     <h3 class="text-xs font-semibold uppercase tracking-wider text-[#5F6368] dark:text-slate-400">Workspace / Team Targets</h3>
                     <span class="text-[11px] text-[#5F6368] dark:text-slate-400">Enter 0 to leave a target unset</span>
                 </div>
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                     <div>
                         <label class="block text-xs font-medium text-[#3C4043] dark:text-slate-300 mb-1">Calls / Day</label>
                         <input type="number" min="0" name="daily_calls_target" value="<?= (int) ($tenant['daily_calls_target'] ?? 0) ?>"
                                class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] px-3 py-2 text-sm font-medium">
                     </div>
                     <div>
-                        <label class="block text-xs font-medium text-[#3C4043] dark:text-slate-300 mb-1">Duration / Day (mins)</label>
+                        <label class="block text-xs font-medium text-[#3C4043] dark:text-slate-300 mb-1">Mins / Day</label>
                         <input type="number" min="0" name="daily_duration_target_mins" value="<?= (int) ($tenant['daily_duration_target_mins'] ?? 0) ?>"
+                               class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] px-3 py-2 text-sm font-medium">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-[#3C4043] dark:text-slate-300 mb-1">Calls / Week</label>
+                        <input type="number" min="0" name="weekly_calls_target" value="<?= (int) ($tenant['weekly_calls_target'] ?? 0) ?>"
+                               class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] px-3 py-2 text-sm font-medium">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-[#3C4043] dark:text-slate-300 mb-1">Mins / Week</label>
+                        <input type="number" min="0" name="weekly_duration_target_mins" value="<?= (int) ($tenant['weekly_duration_target_mins'] ?? 0) ?>"
                                class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] px-3 py-2 text-sm font-medium">
                     </div>
                     <div>
@@ -453,7 +493,7 @@ function renderOasisTargetsAndRedirectTab(
                                class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] px-3 py-2 text-sm font-medium">
                     </div>
                     <div>
-                        <label class="block text-xs font-medium text-[#3C4043] dark:text-slate-300 mb-1">Duration / Month (mins)</label>
+                        <label class="block text-xs font-medium text-[#3C4043] dark:text-slate-300 mb-1">Mins / Month</label>
                         <input type="number" min="0" name="monthly_duration_target_mins" value="<?= (int) ($tenant['monthly_duration_target_mins'] ?? 0) ?>"
                                class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] px-3 py-2 text-sm font-medium">
                     </div>
@@ -473,10 +513,11 @@ function renderOasisTargetsAndRedirectTab(
                         <thead>
                             <tr class="border-b border-[#E8EAED] dark:border-[#2D333E] text-[#5F6368] dark:text-slate-400">
                                 <th class="py-2.5 px-2 font-medium">Phone / Agent</th>
-                                <th class="py-2.5 px-2 font-medium">Today Progress</th>
-                                <th class="py-2.5 px-2 font-medium">Month Progress</th>
+                                <th class="py-2.5 px-2 font-medium">Today / Week</th>
                                 <th class="py-2.5 px-2 font-medium">Calls/Day</th>
                                 <th class="py-2.5 px-2 font-medium">Mins/Day</th>
+                                <th class="py-2.5 px-2 font-medium">Calls/Wk</th>
+                                <th class="py-2.5 px-2 font-medium">Mins/Wk</th>
                                 <th class="py-2.5 px-2 font-medium">Calls/Mo</th>
                                 <th class="py-2.5 px-2 font-medium">Mins/Mo</th>
                                 <th class="py-2.5 px-2 font-medium text-right">Save</th>
@@ -486,8 +527,10 @@ function renderOasisTargetsAndRedirectTab(
                             <?php foreach ($agents as $ag):
                                 $aid = (int) $ag['id'];
                                 $pa = $targetsSummary['per_agent'][$aid] ?? [
-                                    'today_calls' => 0, 'today_mins' => 0, 'month_calls' => 0, 'month_mins' => 0,
+                                    'today_calls' => 0, 'today_mins' => 0, 'week_calls' => 0, 'week_mins' => 0,
+                                    'month_calls' => 0, 'month_mins' => 0,
                                     'daily_calls_target' => 0, 'daily_duration_target_mins' => 0,
+                                    'weekly_calls_target' => 0, 'weekly_duration_target_mins' => 0,
                                     'monthly_calls_target' => 0, 'monthly_duration_target_mins' => 0,
                                 ];
                                 $formId = 'agentTargetForm_' . $aid;
@@ -499,39 +542,39 @@ function renderOasisTargetsAndRedirectTab(
                                     </td>
                                     <td class="py-3 px-2 whitespace-nowrap">
                                         <p class="font-medium text-[#202124] dark:text-white">
-                                            <?= (int) $pa['today_calls'] ?><?= $pa['daily_calls_target'] > 0 ? ' / ' . (int) $pa['daily_calls_target'] : '' ?> calls
+                                            Today: <?= (int) $pa['today_calls'] ?> (<?= (int) $pa['today_mins'] ?>m)
                                         </p>
                                         <p class="text-[11px] text-[#5F6368] dark:text-slate-400">
-                                            <?= (int) $pa['today_mins'] ?><?= $pa['daily_duration_target_mins'] > 0 ? ' / ' . (int) $pa['daily_duration_target_mins'] : '' ?> min
+                                            Week: <?= (int) $pa['week_calls'] ?> (<?= (int) $pa['week_mins'] ?>m)
                                         </p>
                                     </td>
-                                    <td class="py-3 px-2 whitespace-nowrap">
-                                        <p class="font-medium text-[#202124] dark:text-white">
-                                            <?= (int) $pa['month_calls'] ?><?= $pa['monthly_calls_target'] > 0 ? ' / ' . (int) $pa['monthly_calls_target'] : '' ?> calls
-                                        </p>
-                                        <p class="text-[11px] text-[#5F6368] dark:text-slate-400">
-                                            <?= (int) $pa['month_mins'] ?><?= $pa['monthly_duration_target_mins'] > 0 ? ' / ' . (int) $pa['monthly_duration_target_mins'] : '' ?> min
-                                        </p>
-                                    </td>
-                                    <td class="py-3 px-1.5">
+                                    <td class="py-3 px-1">
                                         <form id="<?= $formId ?>" method="POST" action="/targets/agent">
                                             <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
                                             <input type="hidden" name="agent_id" value="<?= $aid ?>">
                                         </form>
                                         <input form="<?= $formId ?>" type="number" min="0" name="daily_calls_target" value="<?= (int) $pa['daily_calls_target'] ?>"
-                                               class="w-16 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
+                                               class="w-14 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
                                     </td>
-                                    <td class="py-3 px-1.5">
+                                    <td class="py-3 px-1">
                                         <input form="<?= $formId ?>" type="number" min="0" name="daily_duration_target_mins" value="<?= (int) $pa['daily_duration_target_mins'] ?>"
+                                               class="w-14 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
+                                    </td>
+                                    <td class="py-3 px-1">
+                                        <input form="<?= $formId ?>" type="number" min="0" name="weekly_calls_target" value="<?= (int) $pa['weekly_calls_target'] ?>"
                                                class="w-16 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
                                     </td>
-                                    <td class="py-3 px-1.5">
-                                        <input form="<?= $formId ?>" type="number" min="0" name="monthly_calls_target" value="<?= (int) $pa['monthly_calls_target'] ?>"
-                                               class="w-20 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
+                                    <td class="py-3 px-1">
+                                        <input form="<?= $formId ?>" type="number" min="0" name="weekly_duration_target_mins" value="<?= (int) $pa['weekly_duration_target_mins'] ?>"
+                                               class="w-16 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
                                     </td>
-                                    <td class="py-3 px-1.5">
+                                    <td class="py-3 px-1">
+                                        <input form="<?= $formId ?>" type="number" min="0" name="monthly_calls_target" value="<?= (int) $pa['monthly_calls_target'] ?>"
+                                               class="w-16 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
+                                    </td>
+                                    <td class="py-3 px-1">
                                         <input form="<?= $formId ?>" type="number" min="0" name="monthly_duration_target_mins" value="<?= (int) $pa['monthly_duration_target_mins'] ?>"
-                                               class="w-20 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
+                                               class="w-16 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2 py-1.5 text-xs">
                                     </td>
                                     <td class="py-3 px-2 text-right">
                                         <button form="<?= $formId ?>" type="submit" class="px-3 py-1.5 rounded-lg bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] hover:bg-[#1A73E8] hover:text-white font-medium transition">
