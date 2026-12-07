@@ -408,7 +408,7 @@ function renderOasisLandingPage(PortalEngine $engine, ?array $currentUser = null
                     <span class="inline-flex items-center justify-center w-11 h-11 rounded-2xl bg-[#061826] text-emerald-400 font-extrabold text-sm">03</span>
                     <h3 class="text-lg font-extrabold text-[#061826] mt-5">Monitor Calls &amp; Grow Sales</h3>
                     <p class="text-sm text-slate-600 mt-2 leading-relaxed">
-                        Watch live synced calls, recover missed prospects immediately, and download clean PDF reports from your browser or iPhone.
+                        Watch live synced calls, recover missed prospects immediately, and download clean PDF reports from any desktop or mobile browser.
                     </p>
                 </div>
             </div>

@@ -11,7 +11,6 @@ require_once __DIR__ . '/portal_auth.php';
 require_once __DIR__ . '/report_export.php';
 require_once __DIR__ . '/super_admin.php';
 require_once __DIR__ . '/legal_pages.php';
-require_once __DIR__ . '/ios_dialer.php';
 require_once __DIR__ . '/landing_page.php';
 require_once __DIR__ . '/targets_redirect.php';
 require_once __DIR__ . '/analytics_reports.php';
@@ -71,7 +70,6 @@ $isSuperAdmin = oasisIsSuperAdmin($currentUser);
 handleOasisSuperAdminActions($engine, $currentUser, $method, $uri);
 
 $tenantId = (int) $currentUser['tenant_id'];
-handleOasisIosDialerActions($engine, $currentUser, $tenantId, $method, $uri);
 handleOasisTargetsAndRedirectActions($engine, $tenantId, $method, $uri);
 $tenantStmt = $pdo->prepare("SELECT * FROM tenants WHERE id = ? LIMIT 1");
 $tenantStmt->execute([$tenantId]);
@@ -862,7 +860,6 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         ['tab' => 'agents', 'label' => 'Connected Phones', 'badge' => $pairedDevicesCount, 'icon' => '<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>'],
                         ['tab' => 'targets', 'label' => 'Targets & Redirect', 'badge' => $activeRedirectCount > 0 ? 'LIVE' : null, 'icon' => '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/>'],
                         ['tab' => 'leads', 'label' => 'Leads & Dialer', 'badge' => count($leads), 'icon' => '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/>'],
-                        ['tab' => 'ios_dialer', 'label' => 'iPhone Dialer', 'badge' => null, 'icon' => '<path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/>'],
                         ['tab' => 'billing', 'label' => 'Plan & Billing', 'badge' => null, 'icon' => '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>'],
                         ['tab' => 'users', 'label' => 'Team', 'badge' => count($portalUsers), 'icon' => '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>'],
                         ['tab' => 'api', 'label' => 'API & Webhooks', 'badge' => null, 'icon' => '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>'],
@@ -944,7 +941,6 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         'sa_accounts' => 'Client Accounts',
                         'sa_users' => 'Users & Passwords',
                         'sa_plans' => 'Plans & Pricing',
-                        'ios_dialer' => 'iPhone Dialer',
                         'analytics' => 'Analytics, Target vs Actual & Insights',
                         'reports' => 'Call Reports',
                         'missed' => 'Missed Calls',
@@ -988,17 +984,6 @@ foreach ($rtStmt->fetchAll() as $rr) {
 
         <!-- Page Body -->
         <main class="p-4 sm:p-8 pb-24 lg:pb-10 max-w-[1200px] w-full mx-auto space-y-6">
-            <!-- Smart iOS Install Banner (auto-shown only in iOS Safari before Add to Home Screen) -->
-            <div id="iosInstallBanner" class="hidden rounded-2xl bg-gradient-to-r from-[#0F172A] to-[#1E3A5F] text-white p-4 shadow-md border border-[#29B6F6]/40 flex items-center justify-between gap-3">
-                <div class="flex items-center gap-3 min-w-0">
-                    <img src="/icon-192.png?v=4" alt="Oasis Calls" class="w-11 h-11 rounded-xl shrink-0 shadow">
-                    <div class="min-w-0">
-                        <p class="text-xs font-extrabold text-[#38BDF8]">Install Oasis Calls iPhone App</p>
-                        <p class="text-[11px] text-slate-200 mt-0.5">Tap Safari <strong>Share (&#8593;)</strong> &rarr; <strong>Add to Home Screen</strong> for full-screen iOS app mode.</p>
-                    </div>
-                </div>
-                <button type="button" onclick="dismissIosInstallBanner()" class="px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-bold shrink-0">Got it</button>
-            </div>
             <?php if ($flashStatus): ?>
                 <div class="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-4 py-3 text-emerald-700 dark:text-emerald-300 text-sm font-medium flex items-center justify-between">
                     <span><?= htmlspecialchars($flashStatus) ?></span>
@@ -2253,9 +2238,6 @@ foreach ($rtStmt->fetchAll() as $rr) {
                     </div>
                 </div>
 
-            <?php elseif ($activeTab === 'ios_dialer'): ?>
-                <?php renderOasisIosDialerTab($currentUser, $leads, $allCalls, $neverAttendedGroups); ?>
-
             <?php else: ?>
                 <!-- Workspace Settings -->
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -2321,9 +2303,9 @@ foreach ($rtStmt->fetchAll() as $rr) {
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
                     <span>Overview</span>
                 </a>
-                <a href="/?tab=ios_dialer" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'ios_dialer' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
-                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z"/></svg>
-                    <span>Dialer</span>
+                <a href="/?tab=analytics" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'analytics' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7" rx="0.5"/><rect x="12" y="6" width="3" height="11" rx="0.5"/><rect x="17" y="13" width="3" height="4" rx="0.5"/></svg>
+                    <span>Analytics</span>
                 </a>
                 <a href="/?tab=reports" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'reports' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
@@ -2463,10 +2445,6 @@ foreach ($rtStmt->fetchAll() as $rr) {
         function toggleMobileMoreSheet() {
             document.getElementById('mobileMoreSheet')?.classList.toggle('hidden');
         }
-        function dismissIosInstallBanner() {
-            localStorage.setItem('oasis_ios_install_dismissed', '1');
-            document.getElementById('iosInstallBanner')?.classList.add('hidden');
-        }
         (function initOasisSecurityCsrf() {
             const meta = document.querySelector('meta[name="csrf-token"]');
             const token = meta ? meta.getAttribute('content') : '';
@@ -2485,11 +2463,6 @@ foreach ($rtStmt->fetchAll() as $rr) {
         (function initOasisPwa() {
             if ('serviceWorker' in navigator) {
                 navigator.serviceWorker.register('/sw.js').catch(() => {});
-            }
-            const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
-            const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
-            if (isIos && !isStandalone && localStorage.getItem('oasis_ios_install_dismissed') !== '1') {
-                document.getElementById('iosInstallBanner')?.classList.remove('hidden');
             }
         })();
     </script>
