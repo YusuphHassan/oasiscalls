@@ -248,6 +248,7 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
 
     $section = ($activeTab === 'superadmin') ? 'sa_overview' : $activeTab;
     $pdo = $engine->pdo;
+    $saCsrf = function_exists('oasisCsrfToken') ? oasisCsrfToken() : '';
     $resetResult = $_SESSION['superadmin_reset_result'] ?? null;
     unset($_SESSION['superadmin_reset_result']);
 
@@ -673,6 +674,7 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
                                 </td>
                                 <td class="py-3.5 px-2">
                                     <form method="POST" action="/superadmin/tenants/plan">
+                                        <input type="hidden" name="_csrf" value="<?= htmlspecialchars($saCsrf) ?>">
                                         <input type="hidden" name="tenant_id" value="<?= (int) $t['id'] ?>">
                                         <select name="plan_code" onchange="this.form.submit()" class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#13161B] px-2.5 py-1 text-xs font-medium">
                                             <?php foreach ($plans as $pCode => $pItem): ?>
@@ -693,6 +695,7 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
                                 <td class="py-3.5 px-2 text-xs text-right">
                                     <?php if (!$isOwn): ?>
                                         <form method="POST" action="/superadmin/tenants/toggle" class="inline">
+                                            <input type="hidden" name="_csrf" value="<?= htmlspecialchars($saCsrf) ?>">
                                             <input type="hidden" name="tenant_id" value="<?= (int) $t['id'] ?>">
                                             <button type="submit" class="px-3 py-1.5 rounded-lg border text-xs font-medium transition <?= $tActive
                                                 ? 'border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10'
@@ -756,6 +759,7 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
                                 </td>
                                 <td class="py-3.5 px-2">
                                     <form method="POST" action="/superadmin/users/reset-password" class="flex flex-wrap items-center gap-2">
+                                        <input type="hidden" name="_csrf" value="<?= htmlspecialchars($saCsrf) ?>">
                                         <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
                                         <input type="text" name="new_password" placeholder="Blank = auto-generate" minlength="6"
                                                class="w-44 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs">
@@ -766,12 +770,14 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
                                     <?php if (!$isSelf): ?>
                                         <div class="inline-flex items-center gap-1.5">
                                             <form method="POST" action="/superadmin/users/toggle-active">
+                                                <input type="hidden" name="_csrf" value="<?= htmlspecialchars($saCsrf) ?>">
                                                 <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
                                                 <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] text-xs font-medium hover:bg-[#F1F3F4] dark:hover:bg-slate-800 transition">
                                                     <?= $uActive ? 'Disable' : 'Enable' ?>
                                                 </button>
                                             </form>
                                             <form method="POST" action="/superadmin/users/toggle-superadmin">
+                                                <input type="hidden" name="_csrf" value="<?= htmlspecialchars($saCsrf) ?>">
                                                 <input type="hidden" name="user_id" value="<?= (int) $u['id'] ?>">
                                                 <button type="submit" class="px-2.5 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] text-xs font-medium hover:bg-[#F1F3F4] dark:hover:bg-slate-800 transition">
                                                     <?= $uSuper ? 'Remove Admin' : 'Make Admin' ?>
@@ -800,6 +806,7 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
                 <?php foreach ($plans as $code => $p): ?>
                     <form method="POST" action="/superadmin/plans/update" class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-5 space-y-3.5">
+                        <input type="hidden" name="_csrf" value="<?= htmlspecialchars($saCsrf) ?>">
                         <input type="hidden" name="plan_code" value="<?= htmlspecialchars($code) ?>">
                         <input type="hidden" name="badge" value="<?= htmlspecialchars((string) ($p['badge'] ?? '')) ?>">
                         <input type="hidden" name="tagline" value="<?= htmlspecialchars((string) ($p['tagline'] ?? '')) ?>">

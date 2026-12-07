@@ -6,10 +6,17 @@ use CallsCloudStandalone\PortalEngine;
 
 function oasisStartSecureSession(): void
 {
+    if (function_exists('oasisSendSecurityHeaders')) {
+        oasisSendSecurityHeaders();
+    }
     if (session_status() === PHP_SESSION_NONE) {
+        @ini_set('session.use_strict_mode', '1');
+        @ini_set('session.use_only_cookies', '1');
+        $isSecure = function_exists('oasisIsHttpsRequest') ? oasisIsHttpsRequest() : false;
         session_set_cookie_params([
             'lifetime' => 86400 * 7,
             'path' => '/',
+            'secure' => $isSecure,
             'httponly' => true,
             'samesite' => 'Lax',
         ]);
@@ -64,8 +71,13 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
     $pdo = $engine->pdo;
     $now = gmdate('Y-m-d H:i:s');
 
-    // POST /logout
+    // POST /logout (CSRF-protected)
     if ($uri === '/logout') {
+        if ($method !== 'POST' || !oasisVerifyCsrf()) {
+            $_SESSION['flash_error'] = 'Invalid logout request. Please use the Sign out button.';
+            header('Location: /?tab=summary');
+            exit;
+        }
         $_SESSION = [];
         if (ini_get('session.use_cookies')) {
             $p = session_get_cookie_params();
@@ -87,6 +99,19 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         }
         $email = strtolower(trim((string) ($_POST['email'] ?? '')));
         $password = (string) ($_POST['password'] ?? '');
+        $ip = function_exists('oasisClientIp') ? oasisClientIp() : '127.0.0.1';
+        $loginBucket = 'login:' . $ip . ':' . $email;
+
+        if (function_exists('oasisCheckRateLimit')) {
+            $rl = oasisCheckRateLimit($pdo, $loginBucket, 10, 900, false);
+            if (!$rl['allowed']) {
+                $mins = max(1, (int) ceil($rl['retry_after'] / 60));
+                $_SESSION['auth_error'] = "Too many failed login attempts. Please wait {$mins} minute(s) before trying again.";
+                $_SESSION['auth_old_email'] = $email;
+                header('Location: /login');
+                exit;
+            }
+        }
 
         $stmt = $pdo->prepare("
             SELECT u.*, COALESCE(t.is_active, 1) AS tenant_is_active
@@ -99,10 +124,16 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         $user = $stmt->fetch();
 
         if (!$user || !password_verify($password, (string) $user['password_hash'])) {
+            if (function_exists('oasisCheckRateLimit')) {
+                oasisCheckRateLimit($pdo, $loginBucket, 10, 900, true);
+            }
             $_SESSION['auth_error'] = 'Invalid email address or password.';
             $_SESSION['auth_old_email'] = $email;
             header('Location: /login');
             exit;
+        }
+        if (function_exists('oasisClearRateLimit')) {
+            oasisClearRateLimit($pdo, $loginBucket);
         }
         if ((int) $user['is_active'] !== 1) {
             $_SESSION['auth_error'] = 'This account has been deactivated by your workspace admin.';
@@ -138,6 +169,16 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
             exit;
         }
 
+        if (function_exists('oasisCheckRateLimit')) {
+            $ip = function_exists('oasisClientIp') ? oasisClientIp() : '127.0.0.1';
+            $rl = oasisCheckRateLimit($pdo, 'register:' . $ip, 5, 3600, true);
+            if (!$rl['allowed']) {
+                $_SESSION['auth_error'] = 'Too many registration attempts from this network. Please try again later.';
+                header('Location: /register');
+                exit;
+            }
+        }
+
         $name = trim((string) ($_POST['name'] ?? ''));
         $company = trim((string) ($_POST['company_name'] ?? ''));
         $email = strtolower(trim((string) ($_POST['email'] ?? '')));
@@ -152,8 +193,8 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
             header('Location: /register');
             exit;
         }
-        if (strlen($password) < 8) {
-            $_SESSION['auth_error'] = 'Password must be at least 8 characters long.';
+        if (strlen($password) < 8 || !preg_match('/[A-Za-z]/', $password) || !preg_match('/[0-9]/', $password)) {
+            $_SESSION['auth_error'] = 'Password must be at least 8 characters and include both letters and numbers.';
             header('Location: /register');
             exit;
         }
@@ -198,12 +239,13 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
             VALUES (?, ?, ?, 'BOTH', ?, ?)
         ")->execute([$newTenantId, $name . ' (Primary)', $code, $now, $now]);
 
-        // Provision initial Operational System API Key
+        // Provision initial Operational System API Key (store masked preview only)
         $apiKey = 'oas_live_' . bin2hex(random_bytes(16));
+        $maskedKey = function_exists('oasisMaskApiKey') ? oasisMaskApiKey($apiKey) : (substr($apiKey, 0, 12) . '••••••••' . substr($apiKey, -4));
         $pdo->prepare("
             INSERT INTO integration_api_keys (tenant_id, label, key_prefix, key_hash, plain_preview, scopes, is_active, created_at)
             VALUES (?, 'Main Operational System Key', ?, ?, ?, 'calls:read,reports:read,leads:read,leads:write,agents:read', 1, ?)
-        ")->execute([$newTenantId, substr($apiKey, 0, 14), hash('sha256', $apiKey), $apiKey, $now]);
+        ")->execute([$newTenantId, substr($apiKey, 0, 14), hash('sha256', $apiKey), $maskedKey, $now]);
 
         session_regenerate_id(true);
         $_SESSION['portal_user_id'] = $newUserId;

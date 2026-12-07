@@ -356,6 +356,7 @@ function renderOasisIosDialerTab(
             </div>
 
             <form method="POST" action="/ios-dialer/log-call" class="space-y-3.5">
+                <input type="hidden" name="_csrf" value="<?= htmlspecialchars(function_exists('oasisCsrfToken') ? oasisCsrfToken() : '') ?>">
                 <input type="hidden" name="lead_id" id="iosModalLeadId" value="0">
 
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 date_default_timezone_set(getenv('APP_TIMEZONE') ?: 'Africa/Dar_es_Salaam');
 
+require_once __DIR__ . '/security.php';
 require_once __DIR__ . '/standalone.php';
 require_once __DIR__ . '/external_api.php';
 require_once __DIR__ . '/portal_auth.php';
@@ -124,12 +125,13 @@ if ($method === 'GET' && ($uri === '/reports/export-csv' || $uri === '/reports/e
     fputcsv($out, ['ID', 'Date', 'Time', 'ClientPhone', 'ContactName', 'CallType', 'DurationSeconds', 'FormattedDuration', 'SimSlot', 'Agent', 'Status', 'Disposition', 'Note']);
     foreach ($filteredExportRows as $r) {
         $sec = oasisCallTimestampSec($r);
+        $safe = fn ($v) => oasisCsvSafeCell($v);
         fputcsv($out, [
-            $r['id'], date('Y-m-d', $sec), date('H:i:s', $sec), $r['client_phone'], $r['contact_name'], $r['call_type'],
+            $r['id'], date('Y-m-d', $sec), date('H:i:s', $sec), $safe($r['client_phone']), $safe($r['contact_name']), $safe($r['call_type']),
             $r['duration_seconds'], PortalEngine::formatDuration((int) $r['duration_seconds']),
-            $r['sim_slot_label'], $r['agent_name'] ?: 'Agent',
+            $safe($r['sim_slot_label']), $safe($r['agent_name'] ?: 'Agent'),
             ((int) $r['is_resolved'] === 1 ? 'Resolved' : 'Never Attended'),
-            $r['disposition_tag'], $r['note'],
+            $safe($r['disposition_tag']), $safe($r['note']),
         ]);
     }
     fclose($out);
@@ -262,11 +264,12 @@ if ($method === 'POST' && $uri === '/leads/import-csv') {
 if ($method === 'POST' && $uri === '/api-keys/create') {
     $label = trim((string) ($_POST['label'] ?? 'Operational System Key')) ?: 'Operational System Key';
     $plainKey = 'oas_live_' . bin2hex(random_bytes(16));
+    $maskedPreview = oasisMaskApiKey($plainKey);
     $pdo->prepare("
         INSERT INTO integration_api_keys (tenant_id, label, key_prefix, key_hash, plain_preview, scopes, is_active, created_at)
         VALUES (?, ?, ?, ?, ?, 'calls:read,reports:read,leads:read,leads:write,agents:read', 1, ?)
-    ")->execute([$tenantId, $label, substr($plainKey, 0, 14), hash('sha256', $plainKey), $plainKey, $now]);
-    $_SESSION['flash_status'] = "Generated API Key '{$label}': {$plainKey}";
+    ")->execute([$tenantId, $label, substr($plainKey, 0, 14), hash('sha256', $plainKey), $maskedPreview, $now]);
+    $_SESSION['flash_status'] = "Generated API Key '{$label}': {$plainKey} (Copy now — stored masked for security.)";
     header('Location: /?tab=api');
     exit;
 }
@@ -286,6 +289,12 @@ if ($method === 'POST' && $uri === '/webhooks/create') {
     $targetUrl = trim((string) ($_POST['target_url'] ?? ''));
     $events = trim((string) ($_POST['events'] ?? 'call.synced,call.missed,lead.updated')) ?: 'call.synced,call.missed,lead.updated';
     if ($targetUrl !== '') {
+        $urlCheck = oasisValidatePublicWebhookUrl($targetUrl);
+        if (!$urlCheck['ok']) {
+            $_SESSION['flash_error'] = 'Webhook blocked: ' . ($urlCheck['error'] ?? 'Use a valid public HTTPS URL.');
+            header('Location: /?tab=api');
+            exit;
+        }
         $secret = 'whsec_' . bin2hex(random_bytes(16));
         $pdo->prepare("
             INSERT INTO webhook_endpoints (tenant_id, name, target_url, signing_secret, events, is_active, created_at)
@@ -364,8 +373,8 @@ if ($method === 'POST' && $uri === '/users/create') {
     $uPass = (string) ($_POST['password'] ?? '');
     $uRole = in_array($_POST['role'] ?? 'manager', ['admin', 'manager', 'viewer'], true) ? $_POST['role'] : 'manager';
 
-    if ($uName === '' || !filter_var($uEmail, FILTER_VALIDATE_EMAIL) || strlen($uPass) < 8) {
-        $_SESSION['flash_error'] = 'Provide a valid name, email, and password (at least 8 characters).';
+    if ($uName === '' || !filter_var($uEmail, FILTER_VALIDATE_EMAIL) || strlen($uPass) < 8 || !preg_match('/[A-Za-z]/', $uPass) || !preg_match('/[0-9]/', $uPass)) {
+        $_SESSION['flash_error'] = 'Provide a valid name, email, and strong password (min 8 chars with letters and numbers).';
     } else {
         $chk = $pdo->prepare("SELECT 1 FROM portal_users WHERE LOWER(email) = ? LIMIT 1");
         $chk->execute([$uEmail]);
@@ -399,8 +408,8 @@ if ($method === 'POST' && $uri === '/users/change-password') {
     $newPass = (string) ($_POST['new_password'] ?? '');
     if (!password_verify($currentPass, (string) $currentUser['password_hash'])) {
         $_SESSION['flash_error'] = 'Current password is incorrect.';
-    } elseif (strlen($newPass) < 8) {
-        $_SESSION['flash_error'] = 'New password must be at least 8 characters.';
+    } elseif (strlen($newPass) < 8 || !preg_match('/[A-Za-z]/', $newPass) || !preg_match('/[0-9]/', $newPass)) {
+        $_SESSION['flash_error'] = 'New password must be at least 8 characters and include both letters and numbers.';
     } else {
         $pdo->prepare("UPDATE portal_users SET password_hash = ?, updated_at = ? WHERE id = ?")
             ->execute([password_hash($newPass, PASSWORD_DEFAULT), $now, $currentUser['id']]);
@@ -744,6 +753,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
     <link rel="shortcut icon" href="/favicon.ico?v=4">
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=4">
     <meta name="theme-color" content="#FFFFFF">
+    <meta name="csrf-token" content="<?= htmlspecialchars($csrfToken) ?>">
     <script>
         (function() {
             const saved = localStorage.getItem('oasis_theme');
@@ -879,6 +889,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                     <p class="text-[11px] text-[#5F6368] dark:text-slate-400 truncate"><?= $isSuperAdmin ? 'Super Admin' : ucfirst((string) $currentUser['role']) ?></p>
                 </div>
                 <form method="POST" action="/logout">
+                    <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
                     <button type="submit" class="px-2.5 py-1 rounded-lg text-xs font-medium text-[#5F6368] hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition">Sign out</button>
                 </form>
             </div>
@@ -932,6 +943,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                 </button>
 
                 <form method="POST" action="/logout" class="lg:hidden">
+                    <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
                     <button type="submit" class="px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-600">Sign out</button>
                 </form>
             </div>
@@ -1988,7 +2000,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         <div class="p-4 rounded-xl bg-slate-900 text-slate-100 space-y-2">
                             <div class="flex items-center justify-between">
                                 <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-mono font-bold">GET /api/v1/external/calls</span>
-                                <a href="/api/v1/external/calls?api_key=<?= urlencode($activeApiKeyPreview) ?>&limit=10" target="_blank" class="text-[#29B6F6] hover:underline font-semibold">Try Live JSON &nearr;</a>
+                                <span class="text-[11px] text-slate-400 font-medium">Header auth only</span>
                             </div>
                             <p class="text-slate-400">Pull synced calls with filters (<code>call_type</code>, <code>phone</code>, <code>from</code>, <code>to</code>, <code>unresolved_only</code>, <code>limit</code>).</p>
                             <pre class="bg-slate-950 p-3 rounded-lg overflow-x-auto text-[11px] text-sky-300">curl -H "X-API-Key: <?= htmlspecialchars($activeApiKeyPreview) ?>" \
@@ -1998,7 +2010,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         <div class="p-4 rounded-xl bg-slate-900 text-slate-100 space-y-2">
                             <div class="flex items-center justify-between">
                                 <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-mono font-bold">GET /api/v1/external/reports/summary</span>
-                                <a href="/api/v1/external/reports/summary?api_key=<?= urlencode($activeApiKeyPreview) ?>" target="_blank" class="text-[#29B6F6] hover:underline font-semibold">Try Live JSON &nearr;</a>
+                                <span class="text-[11px] text-slate-400 font-medium">Header auth only</span>
                             </div>
                             <p class="text-slate-400">Returns all 13 KPI metrics for <code>today</code>, <code>yesterday</code>, <code>last_week</code>, and <code>all_time</code>.</p>
                             <pre class="bg-slate-950 p-3 rounded-lg overflow-x-auto text-[11px] text-sky-300">curl -H "X-API-Key: <?= htmlspecialchars($activeApiKeyPreview) ?>" \
@@ -2434,6 +2446,21 @@ foreach ($rtStmt->fetchAll() as $rr) {
             localStorage.setItem('oasis_ios_install_dismissed', '1');
             document.getElementById('iosInstallBanner')?.classList.add('hidden');
         }
+        (function initOasisSecurityCsrf() {
+            const meta = document.querySelector('meta[name="csrf-token"]');
+            const token = meta ? meta.getAttribute('content') : '';
+            if (!token) return;
+            document.querySelectorAll('form[method="POST"], form[method="post"]').forEach(form => {
+                if (!form.querySelector('input[name="_csrf"]')) {
+                    const input = document.createElement('input');
+                    input.type = 'hidden';
+                    input.name = '_csrf';
+                    input.value = token;
+                    form.appendChild(input);
+                }
+            });
+        })();
+
         (function initOasisPwa() {
             if ('serviceWorker' in navigator) {
                 navigator.serviceWorker.register('/sw.js').catch(() => {});

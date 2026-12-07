@@ -215,6 +215,13 @@ class PortalEngine
                 updated_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_redirect_tenant ON call_redirect_rules(tenant_id, is_enabled);
+
+            CREATE TABLE IF NOT EXISTS security_rate_limits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bucket_hash TEXT NOT NULL,
+                hit_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON security_rate_limits(bucket_hash, hit_at);
         ");
 
         // Dynamic Subscription Plans table (editable from Super Admin)
@@ -272,9 +279,14 @@ class PortalEngine
 
             $tenantId = (int) $this->pdo->query("SELECT id FROM tenants LIMIT 1")->fetchColumn();
 
-            // Seed default Oasis Technologies Admin user if no portal_users exist yet
+            // Seed initial Oasis Technologies Admin user on fresh database (never hardcode passwords in source!)
             $userCount = (int) $this->pdo->query("SELECT COUNT(*) FROM portal_users")->fetchColumn();
             if ($userCount === 0 && $tenantId > 0) {
+                $envAdminPass = trim((string) (getenv('OASIS_ADMIN_PASSWORD') ?: ''));
+                $initialPass = $envAdminPass !== '' ? $envAdminPass : ('Oasis!' . bin2hex(random_bytes(8)));
+                if ($envAdminPass === '') {
+                    error_log('[Oasis Calls Security] Generated one-time bootstrap admin password for admin@oasistech.co.tz. Set OASIS_ADMIN_PASSWORD env var or reset via DB.');
+                }
                 $this->pdo->prepare("
                     INSERT INTO portal_users (tenant_id, name, email, password_hash, role, is_active, is_super_admin, created_at, updated_at)
                     VALUES (?, ?, ?, ?, 'owner', 1, 1, ?, ?)
@@ -282,7 +294,7 @@ class PortalEngine
                     $tenantId,
                     'Oasis Admin',
                     'admin@oasistech.co.tz',
-                    password_hash('Password@123', PASSWORD_DEFAULT),
+                    password_hash($initialPass, PASSWORD_DEFAULT),
                     $now,
                     $now,
                 ]);
@@ -305,19 +317,38 @@ class PortalEngine
                 $this->pdo->exec("UPDATE portal_users SET is_super_admin = 1 WHERE id = (SELECT MIN(id) FROM portal_users)");
             }
 
-            // Seed a default Operational System API Key if none exists
+            // Revoke any legacy hardcoded default key if present in older DBs & mask stored previews
+            $legacyLeakedHash = '8c50339cf7310324f796e905cc4b0290e53d87d4fb9d2063e76a6140110bb6d8';
+            $this->pdo->prepare("UPDATE integration_api_keys SET is_active = 0 WHERE key_hash = ?")
+                ->execute([$legacyLeakedHash]);
+
+            // Mask any unmasked plaintext API key previews stored in earlier versions
+            $unmaskedKeys = $this->pdo->query("SELECT id, plain_preview FROM integration_api_keys WHERE plain_preview LIKE 'oas_live_%' AND plain_preview NOT LIKE '%••••%'")->fetchAll();
+            if (!empty($unmaskedKeys)) {
+                $updMask = $this->pdo->prepare("UPDATE integration_api_keys SET plain_preview = ? WHERE id = ?");
+                foreach ($unmaskedKeys as $uk) {
+                    $rawPrev = (string) ($uk['plain_preview'] ?? '');
+                    $masked = strlen($rawPrev) > 14
+                        ? (substr($rawPrev, 0, 12) . '••••••••' . substr($rawPrev, -4))
+                        : 'oas_live_••••••••';
+                    $updMask->execute([$masked, (int) $uk['id']]);
+                }
+            }
+
+            // Seed a cryptographically random Operational System API Key on fresh database
             $keyCount = (int) $this->pdo->query("SELECT COUNT(*) FROM integration_api_keys")->fetchColumn();
             if ($keyCount === 0 && $tenantId > 0) {
-                $defaultKey = 'oas_live_7f9a4b2c8e1d60349f2a1b8c7d6e5f40';
+                $randomKey = 'oas_live_' . bin2hex(random_bytes(16));
+                $maskedPreview = substr($randomKey, 0, 12) . '••••••••' . substr($randomKey, -4);
                 $this->pdo->prepare("
                     INSERT INTO integration_api_keys (tenant_id, label, key_prefix, key_hash, plain_preview, scopes, is_active, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, 1, ?)
                 ")->execute([
                     $tenantId,
                     'Main Operational System (ERP / CRM)',
-                    substr($defaultKey, 0, 14),
-                    hash('sha256', $defaultKey),
-                    $defaultKey,
+                    substr($randomKey, 0, 14),
+                    hash('sha256', $randomKey),
+                    $maskedPreview,
                     'calls:read,reports:read,leads:read,leads:write,agents:read',
                     $now,
                 ]);
@@ -697,6 +728,18 @@ class PortalEngine
             $statusCode = 0;
             $snippet = '';
 
+            if (function_exists('oasisValidatePublicWebhookUrl')) {
+                $urlCheck = oasisValidatePublicWebhookUrl((string) $hook['target_url']);
+                if (!$urlCheck['ok']) {
+                    $this->pdo->prepare("
+                        UPDATE webhook_endpoints
+                        SET last_status_code = 0, last_triggered_at = ?, last_response_snippet = ?
+                        WHERE id = ?
+                    ")->execute([gmdate('Y-m-d H:i:s'), 'BLOCKED: ' . ($urlCheck['error'] ?? 'Unsafe URL'), $hook['id']]);
+                    continue;
+                }
+            }
+
             if (function_exists('curl_init')) {
                 $ch = curl_init($hook['target_url']);
                 curl_setopt_array($ch, [
@@ -705,6 +748,11 @@ class PortalEngine
                     CURLOPT_RETURNTRANSFER => true,
                     CURLOPT_TIMEOUT => 4,
                     CURLOPT_CONNECTTIMEOUT => 3,
+                    CURLOPT_FOLLOWLOCATION => false,
+                    CURLOPT_MAXREDIRS => 0,
+                    CURLOPT_PROTOCOLS => CURLPROTO_HTTPS | CURLPROTO_HTTP,
+                    CURLOPT_SSL_VERIFYPEER => true,
+                    CURLOPT_SSL_VERIFYHOST => 2,
                     CURLOPT_HTTPHEADER => [
                         'Content-Type: application/json',
                         'X-Oasis-Event: ' . $eventName,
@@ -741,29 +789,19 @@ class PortalEngine
             return [422, ['message' => 'A valid 6-digit pairing_code and device_uuid are required.']];
         }
 
-        // Allow exact 6-digit pairing code OR tenant connect alias OAS-0226-1106 -> primary agent
+        // Require an exact registered pairing code (no hardcoded fallback aliases)
         $stmt = $this->pdo->prepare("
             SELECT a.*, t.name AS tenant_name, t.plan_code AS tenant_plan_code, COALESCE(t.is_active, 1) AS tenant_is_active
             FROM agents a
             JOIN tenants t ON t.id = a.tenant_id
-            WHERE a.pairing_code = ? OR a.pairing_code = ?
+            WHERE a.pairing_code = ? OR (LENGTH(?) >= 6 AND a.pairing_code = ?)
             LIMIT 1
         ");
-        $stmt->execute([$rawCode, $digitsOnly]);
+        $stmt->execute([$rawCode, $digitsOnly, $digitsOnly]);
         $agent = $stmt->fetch();
 
-        if (!$agent && strtoupper($rawCode) === 'OAS-0226-1106') {
-            $agent = $this->pdo->query("
-                SELECT a.*, t.name AS tenant_name, t.plan_code AS tenant_plan_code, COALESCE(t.is_active, 1) AS tenant_is_active
-                FROM agents a
-                JOIN tenants t ON t.id = a.tenant_id
-                ORDER BY a.id ASC
-                LIMIT 1
-            ")->fetch();
-        }
-
         if (!$agent) {
-            return [422, ['message' => 'Invalid pairing code. Use a 6-digit code from Agents & SIM Devices.']];
+            return [422, ['message' => 'Invalid pairing code. Use a 6-digit code from Connected Phones.']];
         }
 
         if ((int) ($agent['tenant_is_active'] ?? 1) !== 1) {
@@ -930,20 +968,35 @@ class PortalEngine
                 }
             }
 
-            $existingStmt = $this->pdo->prepare("SELECT id FROM call_logs WHERE sync_hash = ? LIMIT 1");
+            // Strict multi-tenant isolation: never allow one tenant to overwrite another tenant's sync_hash!
+            $existingStmt = $this->pdo->prepare("SELECT id, tenant_id FROM call_logs WHERE sync_hash = ? LIMIT 1");
             $existingStmt->execute([$syncHash]);
-            $existingId = $existingStmt->fetchColumn();
+            $existingRow = $existingStmt->fetch();
+            $existingId = false;
+
+            if ($existingRow) {
+                if ((int) $existingRow['tenant_id'] === $tenantId) {
+                    $existingId = (int) $existingRow['id'];
+                } else {
+                    // Collision across different tenants: namespace hash for this tenant safely
+                    $syncHash = 't' . $tenantId . '_' . $syncHash;
+                    $existingStmt->execute([$syncHash]);
+                    $scopedRow = $existingStmt->fetch();
+                    if ($scopedRow && (int) $scopedRow['tenant_id'] === $tenantId) {
+                        $existingId = (int) $scopedRow['id'];
+                    }
+                }
+            }
 
             if ($existingId) {
                 $this->pdo->prepare("
                     UPDATE call_logs
-                    SET tenant_id = ?, agent_id = ?, client_phone = ?, normalized_phone = ?, contact_name = ?,
+                    SET agent_id = ?, client_phone = ?, normalized_phone = ?, contact_name = ?,
                         call_type = ?, duration_seconds = ?, call_timestamp = ?, sim_slot_index = ?, sim_slot_label = ?,
                         is_resolved = ?, disposition_tag = ?, note = ?, follow_up_timestamp = ?,
                         local_recording_uri = ?, cloud_recording_url = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND tenant_id = ?
                 ")->execute([
-                    $tenantId,
                     $agentId,
                     $clientPhone,
                     $normalizedPhone,
@@ -961,6 +1014,7 @@ class PortalEngine
                     $item['cloud_recording_url'] ?? null,
                     $now,
                     $existingId,
+                    $tenantId,
                 ]);
                 $callLogId = (int) $existingId;
             } else {

@@ -137,27 +137,40 @@ function handleOasisLegalRoutes(PortalEngine $engine, string $method, string $ur
         exit;
     }
 
-    // /delete-account (GET / POST)
+    // /delete-account (GET / POST — CSRF & Rate-Limit protected)
     $submittedRef = null;
     $formError = null;
+    $csrfToken = function_exists('oasisCsrfToken') ? oasisCsrfToken() : '';
     if ($method === 'POST') {
-        $email = strtolower(trim((string) ($_POST['email'] ?? '')));
-        $org = trim((string) ($_POST['organization'] ?? ''));
-        $phone = trim((string) ($_POST['phone_number'] ?? ''));
-        $scope = in_array((string) ($_POST['scope'] ?? 'full_account'), ['full_account', 'call_logs_only'], true)
-            ? (string) $_POST['scope']
-            : 'full_account';
-        $reason = trim((string) ($_POST['reason'] ?? ''));
+        if (function_exists('oasisVerifyCsrf') && !oasisVerifyCsrf()) {
+            $formError = 'Security session expired. Please reload the page and submit again.';
+        } elseif (function_exists('oasisCheckRateLimit')) {
+            $ip = function_exists('oasisClientIp') ? oasisClientIp() : '127.0.0.1';
+            $rl = oasisCheckRateLimit($pdo, 'delete_account:' . $ip, 5, 3600, true);
+            if (!$rl['allowed']) {
+                $formError = 'Too many deletion requests submitted from this network. Please try again later.';
+            }
+        }
 
-        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $formError = 'Please enter a valid account email address so we can locate and verify your workspace.';
-        } else {
-            $ref = 'DEL-' . strtoupper(substr(bin2hex(random_bytes(4)), 0, 8));
-            $pdo->prepare("
-                INSERT INTO data_deletion_requests (email, organization, phone_number, scope, reason, reference_code, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)
-            ")->execute([$email, $org ?: null, $phone ?: null, $scope, $reason ?: null, $ref, gmdate('Y-m-d H:i:s')]);
-            $submittedRef = $ref;
+        if ($formError === null) {
+            $email = strtolower(trim((string) ($_POST['email'] ?? '')));
+            $org = trim((string) ($_POST['organization'] ?? ''));
+            $phone = trim((string) ($_POST['phone_number'] ?? ''));
+            $scope = in_array((string) ($_POST['scope'] ?? 'full_account'), ['full_account', 'call_logs_only'], true)
+                ? (string) $_POST['scope']
+                : 'full_account';
+            $reason = trim((string) ($_POST['reason'] ?? ''));
+
+            if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                $formError = 'Please enter a valid account email address so we can locate and verify your workspace.';
+            } else {
+                $ref = 'DEL-' . strtoupper(substr(bin2hex(random_bytes(4)), 0, 8));
+                $pdo->prepare("
+                    INSERT INTO data_deletion_requests (email, organization, phone_number, scope, reason, reference_code, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                ")->execute([$email, $org ?: null, $phone ?: null, $scope, $reason ?: null, $ref, gmdate('Y-m-d H:i:s')]);
+                $submittedRef = $ref;
+            }
         }
     }
     ?>
@@ -216,6 +229,7 @@ function handleOasisLegalRoutes(PortalEngine $engine, string $method, string $ur
         </section>
 
         <form method="POST" action="/delete-account" class="space-y-4 pt-3 border-t border-slate-100">
+            <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
             <h3 class="text-base font-extrabold text-[#0F172A]">Submit Deletion Request</h3>
 
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">

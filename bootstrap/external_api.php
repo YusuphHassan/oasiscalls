@@ -6,7 +6,11 @@ use CallsCloudStandalone\PortalEngine;
 
 function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri): void
 {
+    if (function_exists('oasisSendSecurityHeaders')) {
+        oasisSendSecurityHeaders();
+    }
     header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
     header('Access-Control-Allow-Origin: *');
     header('Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, Accept');
     header('Access-Control-Allow-Methods: GET, POST, PATCH, PUT, DELETE, OPTIONS');
@@ -22,34 +26,54 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
         $payload = $_POST;
     }
 
-    // 1. Public Health & Sync Check Endpoint
+    $clientIp = function_exists('oasisClientIp') ? oasisClientIp() : '127.0.0.1';
+
+    // 1. Minimal Public Health Check Endpoint (no internal tenant/volume disclosure)
     if ($method === 'GET' && ($uri === '/api/v1/health' || $uri === '/api/v1/ping')) {
-        $tenant = $engine->pdo->query("SELECT id, name, plan_code FROM tenants LIMIT 1")->fetch();
-        $callsCount = (int) $engine->pdo->query("SELECT COUNT(*) FROM call_logs")->fetchColumn();
-        $agentsCount = (int) $engine->pdo->query("SELECT COUNT(*) FROM agents")->fetchColumn();
         http_response_code(200);
         echo json_encode([
             'status' => 'ok',
-            'service' => 'Oasis Technologies Cloud Sync API',
-            'tenant_name' => $tenant['name'] ?? 'Oasis Technologies',
-            'plan' => $tenant['plan_code'] ?? 'growth',
-            'total_calls' => $callsCount,
-            'total_agents' => $agentsCount,
+            'service' => 'Oasis Calls Cloud Sync API',
             'server_time_utc' => gmdate('c'),
         ], JSON_UNESCAPED_SLASHES);
         exit;
     }
 
-    // 2. Android Agent Pairing Endpoint
+    // 2. Android Agent Pairing Endpoint (Rate-Limited to prevent 6-digit code brute-forcing)
     if ($method === 'POST' && $uri === '/api/v1/agent/pair') {
+        if (function_exists('oasisCheckRateLimit')) {
+            $rl = oasisCheckRateLimit($engine->pdo, 'api_pair:' . $clientIp, 10, 900, true);
+            if (!$rl['allowed']) {
+                header('Retry-After: ' . $rl['retry_after']);
+                http_response_code(429);
+                echo json_encode([
+                    'status' => 'error',
+                    'message' => 'Too many pairing attempts. Please wait before trying again.',
+                    'retry_after_seconds' => $rl['retry_after'],
+                ], JSON_UNESCAPED_SLASHES);
+                exit;
+            }
+        }
         [$status, $body] = $engine->apiPair($payload);
         http_response_code($status);
         echo json_encode($body, JSON_UNESCAPED_SLASHES);
         exit;
     }
 
-    // 3. External Operational System API (X-API-Key or Bearer oas_...)
+    // 3. External Operational System API (X-API-Key or Bearer oas_... + Rate-Limited)
     if (strpos($uri, '/api/v1/external/') === 0) {
+        if (function_exists('oasisCheckRateLimit')) {
+            $rl = oasisCheckRateLimit($engine->pdo, 'api_ext:' . $clientIp, 120, 60, true);
+            if (!$rl['allowed']) {
+                header('Retry-After: ' . $rl['retry_after']);
+                http_response_code(429);
+                echo json_encode([
+                    'status' => 'error',
+                    'message' => 'Rate limit exceeded. Max 120 requests per minute.',
+                ], JSON_UNESCAPED_SLASHES);
+                exit;
+            }
+        }
         $apiKey = PortalEngine::extractApiKeyHeader();
         $keyRecord = $engine->authenticateExternalApiKey($apiKey);
         if (!$keyRecord) {
@@ -281,10 +305,11 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
             $stmt = $pdo->prepare("SELECT * FROM call_logs WHERE tenant_id = ? ORDER BY call_timestamp DESC");
             $stmt->execute([$tenantId]);
             while ($r = $stmt->fetch()) {
+                $safe = fn ($v) => function_exists('oasisCsvSafeCell') ? oasisCsvSafeCell($v) : (string) ($v ?? '');
                 fputcsv($out, [
-                    $r['id'], $r['sync_hash'], $r['client_phone'], $r['contact_name'],
-                    $r['call_type'], $r['duration_seconds'], $r['call_timestamp'],
-                    $r['sim_slot_label'], $r['is_resolved'], $r['disposition_tag'], $r['note'],
+                    $r['id'], $safe($r['sync_hash']), $safe($r['client_phone']), $safe($r['contact_name']),
+                    $safe($r['call_type']), $r['duration_seconds'], $r['call_timestamp'],
+                    $safe($r['sim_slot_label']), $r['is_resolved'], $safe($r['disposition_tag']), $safe($r['note']),
                 ]);
             }
             fclose($out);
