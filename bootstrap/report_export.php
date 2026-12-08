@@ -22,7 +22,7 @@ function oasisCallTimestampSec(array $call): int
 function oasisResolveDateWindow(string $range, string $dateFrom = '', string $dateTo = ''): array
 {
     $range = strtolower(trim($range));
-    $valid = ['today', 'yesterday', 'last_7_days', 'last_week', 'this_month', 'last_30_days', 'all', 'custom'];
+    $valid = ['today', 'yesterday', 'last_7_days', 'last_week', 'this_month', 'last_30_days', 'last_90_days', 'all', 'custom'];
     if (!in_array($range, $valid, true)) {
         $range = 'all';
     }
@@ -132,6 +132,20 @@ function oasisResolveDateWindow(string $range, string $dateFrom = '', string $da
         ];
     }
 
+    if ($range === 'last_90_days') {
+        $startTs = strtotime('-89 days 00:00:00');
+        $endTs = strtotime('today 23:59:59');
+        return [
+            'range' => 'last_90_days',
+            'date_from' => date('Y-m-d', $startTs),
+            'date_to' => $todayStr,
+            'start_ts' => $startTs,
+            'end_ts' => $endTs,
+            'label' => 'Last 90 Days',
+            'subtitle' => date('d M Y', $startTs) . ' – ' . date('d M Y', $endTs),
+        ];
+    }
+
     return [
         'range' => 'all',
         'date_from' => '',
@@ -182,6 +196,7 @@ function oasisFilterCalls(
             'never_attended' => !$resolved && in_array($type, ['MISSED', 'REJECTED'], true),
             'not_pickup' => $type === 'OUTGOING' && $dur === 0 && ($c['disposition_tag'] ?? '') !== 'Cancelled',
             'connected' => $dur > 0,
+            'recordings' => !empty($c['cloud_recording_url']) && strpos((string) $c['cloud_recording_url'], '/recordings/') === 0,
             default => true,
         };
         if (!$matchesFilter) {
@@ -204,6 +219,107 @@ function oasisFilterCalls(
 
         return true;
     }));
+}
+
+/**
+ * Aggregate per-client call counts & total call durations for Top Clients ranking and sorting.
+ */
+function oasisComputeTopClients(array $calls, string $sortBy = 'calls', int $limit = 10): array
+{
+    $clients = [];
+    foreach ($calls as $c) {
+        $rawPhone = trim((string) ($c['client_phone'] ?? ''));
+        $key = trim((string) ($c['normalized_phone'] ?? '')) ?: $rawPhone;
+        if ($key === '') {
+            continue;
+        }
+        $type = strtoupper((string) ($c['call_type'] ?? ''));
+        $dur = max(0, (int) ($c['duration_seconds'] ?? 0));
+        $ts = oasisCallTimestampSec($c);
+        $name = trim((string) ($c['contact_name'] ?? ''));
+
+        if (!isset($clients[$key])) {
+            $clients[$key] = [
+                'key' => $key,
+                'client_phone' => $rawPhone ?: $key,
+                'contact_name' => $name !== '' ? $name : ($rawPhone ?: $key),
+                'total_calls' => 0,
+                'incoming' => 0,
+                'outgoing' => 0,
+                'missed' => 0,
+                'connected' => 0,
+                'total_duration_seconds' => 0,
+                'last_call_ts' => $ts,
+            ];
+        } else {
+            if ($name !== '' && ($clients[$key]['contact_name'] === $clients[$key]['client_phone'])) {
+                $clients[$key]['contact_name'] = $name;
+            }
+            if ($ts > $clients[$key]['last_call_ts']) {
+                $clients[$key]['last_call_ts'] = $ts;
+            }
+        }
+
+        $clients[$key]['total_calls']++;
+        $clients[$key]['total_duration_seconds'] += $dur;
+        if ($dur > 0) {
+            $clients[$key]['connected']++;
+        }
+        if ($type === 'INCOMING') {
+            $clients[$key]['incoming']++;
+        } elseif ($type === 'OUTGOING') {
+            $clients[$key]['outgoing']++;
+        } elseif ($type === 'MISSED' || $type === 'REJECTED') {
+            $clients[$key]['missed']++;
+        }
+    }
+
+    $list = array_values($clients);
+    usort($list, function (array $a, array $b) use ($sortBy): int {
+        if ($sortBy === 'duration') {
+            $cmp = $b['total_duration_seconds'] <=> $a['total_duration_seconds'];
+            return $cmp !== 0 ? $cmp : ($b['total_calls'] <=> $a['total_calls']);
+        }
+        $cmp = $b['total_calls'] <=> $a['total_calls'];
+        return $cmp !== 0 ? $cmp : ($b['total_duration_seconds'] <=> $a['total_duration_seconds']);
+    });
+
+    return [
+        'map' => $clients,
+        'top' => array_slice($list, 0, $limit),
+        'total_unique' => count($list),
+    ];
+}
+
+/**
+ * Sort filtered report calls by latest, duration, or client activity volume/duration.
+ */
+function oasisSortReportCalls(array $calls, string $sortBy, array $clientMap): array
+{
+    if ($sortBy === '' || $sortBy === 'latest') {
+        return $calls;
+    }
+    usort($calls, function (array $a, array $b) use ($sortBy, $clientMap): int {
+        $keyA = trim((string) ($a['normalized_phone'] ?? '')) ?: trim((string) ($a['client_phone'] ?? ''));
+        $keyB = trim((string) ($b['normalized_phone'] ?? '')) ?: trim((string) ($b['client_phone'] ?? ''));
+        $statA = $clientMap[$keyA] ?? ['total_calls' => 0, 'total_duration_seconds' => 0];
+        $statB = $clientMap[$keyB] ?? ['total_calls' => 0, 'total_duration_seconds' => 0];
+
+        return match ($sortBy) {
+            'duration_desc' => ((int) $b['duration_seconds'] <=> (int) $a['duration_seconds'])
+                ?: (oasisCallTimestampSec($b) <=> oasisCallTimestampSec($a)),
+            'duration_asc' => ((int) $a['duration_seconds'] <=> (int) $b['duration_seconds'])
+                ?: (oasisCallTimestampSec($b) <=> oasisCallTimestampSec($a)),
+            'client_calls' => ($statB['total_calls'] <=> $statA['total_calls'])
+                ?: ($statB['total_duration_seconds'] <=> $statA['total_duration_seconds'])
+                ?: (oasisCallTimestampSec($b) <=> oasisCallTimestampSec($a)),
+            'client_duration' => ($statB['total_duration_seconds'] <=> $statA['total_duration_seconds'])
+                ?: ($statB['total_calls'] <=> $statA['total_calls'])
+                ?: (oasisCallTimestampSec($b) <=> oasisCallTimestampSec($a)),
+            default => oasisCallTimestampSec($b) <=> oasisCallTimestampSec($a),
+        };
+    });
+    return $calls;
 }
 
 /**

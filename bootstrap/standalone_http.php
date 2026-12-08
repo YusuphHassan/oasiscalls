@@ -115,6 +115,93 @@ if ($method === 'GET' && preg_match('#^/recordings/(\d+)$#', $uri, $recMatch)) {
     exit;
 }
 
+// Authenticated Tenant-Scoped Client Call History JSON API (GET /calls/client-history?phone=...)
+if ($method === 'GET' && $uri === '/calls/client-history') {
+    header('Content-Type: application/json; charset=utf-8');
+    $rawPhone = trim((string) ($_GET['phone'] ?? ''));
+    $normPhone = PortalEngine::normalizePhone($rawPhone);
+    $digitsTail = preg_replace('/\D+/', '', $rawPhone) ?: '';
+    $tail9 = strlen($digitsTail) >= 9 ? substr($digitsTail, -9) : $digitsTail;
+
+    if ($rawPhone === '' && $normPhone === '') {
+        http_response_code(422);
+        echo json_encode(['status' => 'error', 'message' => 'Phone number is required.']);
+        exit;
+    }
+
+    $params = [$tenantId, $rawPhone, $normPhone];
+    $whereTail = '';
+    if (strlen($tail9) >= 7) {
+        $whereTail = ' OR c.normalized_phone LIKE ? OR c.client_phone LIKE ?';
+        $params[] = '%' . $tail9;
+        $params[] = '%' . $tail9;
+    }
+
+    $hStmt = $pdo->prepare("
+        SELECT c.*, a.name AS agent_name
+        FROM call_logs c
+        LEFT JOIN agents a ON a.id = c.agent_id
+        WHERE c.tenant_id = ?
+          AND (c.client_phone = ? OR c.normalized_phone = ?{$whereTail})
+        ORDER BY c.call_timestamp DESC
+        LIMIT 200
+    ");
+    $hStmt->execute($params);
+    $rows = $hStmt->fetchAll();
+
+    $contactName = $rawPhone;
+    $displayPhone = $rawPhone;
+    $totDur = 0;
+    $inc = 0; $out = 0; $mis = 0;
+    $historyItems = [];
+    foreach ($rows as $r) {
+        if (!empty($r['contact_name']) && $contactName === $rawPhone) {
+            $contactName = (string) $r['contact_name'];
+        }
+        if (!empty($r['client_phone']) && $displayPhone === $rawPhone) {
+            $displayPhone = (string) $r['client_phone'];
+        }
+        $type = strtoupper((string) ($r['call_type'] ?? ''));
+        $dur = max(0, (int) ($r['duration_seconds'] ?? 0));
+        $totDur += $dur;
+        if ($type === 'INCOMING') $inc++;
+        elseif ($type === 'OUTGOING') $out++;
+        else $mis++;
+
+        $sec = oasisCallTimestampSec($r);
+        $recUrl = (!empty($r['cloud_recording_url']) && strpos((string) $r['cloud_recording_url'], '/recordings/') === 0)
+            ? (string) $r['cloud_recording_url']
+            : null;
+        $historyItems[] = [
+            'id' => (int) $r['id'],
+            'date' => date('d M Y', $sec),
+            'time' => date('H:i', $sec),
+            'call_type' => $type,
+            'duration_seconds' => $dur,
+            'duration_formatted' => PortalEngine::formatDuration($dur),
+            'agent_name' => (string) ($r['agent_name'] ?: $r['sim_slot_label'] ?: 'Phone'),
+            'sim_slot' => (string) ($r['sim_slot_label'] ?: ''),
+            'is_resolved' => (int) ($r['is_resolved'] ?? 1) === 1,
+            'disposition_tag' => (string) ($r['disposition_tag'] ?? ''),
+            'note' => (string) ($r['note'] ?? ''),
+            'recording_url' => $recUrl,
+        ];
+    }
+
+    echo json_encode([
+        'status' => 'ok',
+        'contact_name' => $contactName,
+        'client_phone' => $displayPhone,
+        'total_calls' => count($historyItems),
+        'incoming' => $inc,
+        'outgoing' => $out,
+        'missed' => $mis,
+        'total_duration_formatted' => PortalEngine::formatDuration($totDur),
+        'calls' => $historyItems,
+    ], JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
 if ($method === 'GET' && ($uri === '/reports/export-csv' || $uri === '/reports/export-pdf')) {
     $expRange = trim((string) ($_GET['range'] ?? 'all'));
     $expFrom = trim((string) ($_GET['date_from'] ?? ''));
@@ -683,8 +770,16 @@ foreach ($neverAttendedCalls as $mc) {
     }
 }
 
-// Filtered Report Rows + Metrics (used by Call Reports tab, preserving custom date + agent + search)
+// Filtered Report Rows + Metrics + Top Clients & Sorting (used by Call Reports tab, preserving custom date + agent + search)
+$reportSort = strtolower(trim((string) ($_GET['sort'] ?? 'latest')));
+if (!in_array($reportSort, ['latest', 'duration_desc', 'duration_asc', 'client_calls', 'client_duration'], true)) {
+    $reportSort = 'latest';
+}
+$topClientsMode = strtolower(trim((string) ($_GET['top_by'] ?? 'calls'))) === 'duration' ? 'duration' : 'calls';
+
 $filteredReportRows = oasisFilterCalls($allCalls, $activeWindow, $reportFilter, $searchQuery, $agentFilterId);
+$topClientsData = oasisComputeTopClients($filteredReportRows, $topClientsMode, 10);
+$filteredReportRows = oasisSortReportCalls($filteredReportRows, $reportSort, $topClientsData['map']);
 $reportMetrics = $engine->computePeriodMetrics($filteredReportRows);
 $reportIncomingDur = PortalEngine::formatDuration((int) $reportMetrics['incoming_duration_seconds']);
 $reportOutgoingDur = PortalEngine::formatDuration((int) $reportMetrics['outgoing_duration_seconds']);
@@ -1010,61 +1105,70 @@ foreach ($rtStmt->fetchAll() as $rr) {
                 $drillUrl = fn (string $f): string => '/?' . oasisBuildQuery(array_merge($drillParams, ['filter' => $f]));
                 $dashPresets = [
                     'today' => 'Today',
-                    'yesterday' => 'Yesterday',
-                    'last_7_days' => 'Last 7 days',
-                    'this_month' => 'This month',
-                    'all' => 'All time',
+                    'last_7_days' => '7D',
+                    'last_30_days' => '30D',
+                    'last_90_days' => '90D',
+                    'all' => 'All',
                 ];
                 ?>
 
-                <!-- 1. Ultra-Clean Date & Export Bar -->
-                <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-4 space-y-3">
+                <!-- 1. Clean Pill-Tile Date & Export Bar (Today | 7D | 30D | 90D | All | Custom) -->
+                <div class="space-y-3">
                     <div class="flex flex-wrap items-center justify-between gap-3">
-                        <div class="flex flex-wrap items-center gap-1.5">
+                        <div class="flex flex-wrap items-center gap-2">
                             <?php foreach ($dashPresets as $pKey => $pLabel):
                                 $pUrl = '/?' . oasisBuildQuery(['tab' => 'summary', 'range' => $pKey, 'agent_id' => $agentFilterId]);
                                 $isCurrent = ($dateScope === $pKey) || ($pKey === 'last_7_days' && $dateScope === 'last_week');
                             ?>
                                 <a href="<?= htmlspecialchars($pUrl) ?>"
-                                   class="px-3.5 py-1.5 rounded-full text-xs font-medium transition <?= $isCurrent
-                                       ? 'bg-[#E8F0FE] dark:bg-[#1A73E8]/25 text-[#1967D2] dark:text-[#8AB4F8]'
-                                       : 'text-[#5F6368] dark:text-slate-400 hover:bg-[#F1F3F4] dark:hover:bg-white/5' ?>">
+                                   class="px-4 py-2 rounded-xl text-sm font-medium border transition <?= $isCurrent
+                                       ? 'bg-[#5B9A3D] border-[#5B9A3D] text-white shadow-sm'
+                                       : 'bg-white dark:bg-[#1B1F27] border-[#E5E7EB] dark:border-[#2D333E] text-[#1F2937] dark:text-slate-200 hover:bg-[#F8F9FA] dark:hover:bg-white/5' ?>">
                                     <?= $pLabel ?>
                                 </a>
                             <?php endforeach; ?>
+
+                            <button type="button" onclick="toggleDateCustomPanel('summaryCustomDateForm')"
+                                    class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium border transition <?= $dateScope === 'custom'
+                                        ? 'bg-[#5B9A3D] border-[#5B9A3D] text-white shadow-sm'
+                                        : 'bg-white dark:bg-[#1B1F27] border-[#E5E7EB] dark:border-[#2D333E] text-[#1F2937] dark:text-slate-200 hover:bg-[#F8F9FA] dark:hover:bg-white/5' ?>">
+                                <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                                <span>Custom</span>
+                            </button>
                         </div>
 
                         <div class="flex items-center gap-2">
+                            <span class="text-xs text-[#5F6368] dark:text-slate-400 hidden md:inline mr-1"><?= htmlspecialchars($activeWindow['subtitle']) ?></span>
                             <a href="/reports/export-pdf?<?= htmlspecialchars($dashboardExportQuery) ?>" target="_blank"
-                               class="px-3.5 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-medium transition">
+                               class="px-3.5 py-2 rounded-xl bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-medium transition">
                                 Export PDF
                             </a>
                             <a href="/reports/export-csv?<?= htmlspecialchars($dashboardExportQuery) ?>"
-                               class="px-3 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] hover:bg-[#F1F3F4] dark:hover:bg-white/5 text-xs font-medium text-[#3C4043] dark:text-slate-200 transition">
+                               class="px-3.5 py-2 rounded-xl border border-[#E5E7EB] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] hover:bg-[#F8F9FA] dark:hover:bg-white/5 text-xs font-medium text-[#3C4043] dark:text-slate-200 transition">
                                 CSV
                             </a>
                         </div>
                     </div>
 
-                    <form method="GET" action="/" class="flex flex-wrap items-center gap-2.5 pt-2.5 border-t border-[#F1F3F4] dark:border-[#2D333E] text-xs">
+                    <form id="summaryCustomDateForm" method="GET" action="/"
+                          class="<?= ($dateScope === 'custom' || count($agents) > 1 && $agentFilterId) ? 'flex' : 'hidden' ?> flex-wrap items-center gap-2.5 rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-3.5 text-xs">
                         <input type="hidden" name="tab" value="summary">
                         <input type="hidden" name="range" value="custom">
                         <span class="text-[#5F6368] dark:text-slate-400 font-medium">Custom range:</span>
                         <input type="date" name="date_from" value="<?= htmlspecialchars($dateFromValue) ?>"
-                               class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1 text-xs">
+                               class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs">
                         <span class="text-[#5F6368]">to</span>
                         <input type="date" name="date_to" value="<?= htmlspecialchars($dateToValue) ?>"
-                               class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1 text-xs">
+                               class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs">
                         <?php if (count($agents) > 1): ?>
-                            <select name="agent_id" class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1 text-xs">
+                            <select name="agent_id" class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs">
                                 <option value="">All phones</option>
                                 <?php foreach ($agents as $ag): ?>
                                     <option value="<?= (int) $ag['id'] ?>" <?= $agentFilterId === (int) $ag['id'] ? 'selected' : '' ?>><?= htmlspecialchars($ag['name']) ?></option>
                                 <?php endforeach; ?>
                             </select>
                         <?php endif; ?>
-                        <button type="submit" class="px-3 py-1 rounded-lg bg-[#202124] dark:bg-white text-white dark:text-[#202124] text-xs font-medium transition">Apply</button>
-                        <span class="text-[#5F6368] dark:text-slate-400 ml-auto hidden sm:inline"><?= htmlspecialchars($activeWindow['subtitle']) ?></span>
+                        <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-[#5B9A3D] hover:bg-emerald-700 text-white text-xs font-medium transition">Apply</button>
                     </form>
                 </div>
 
@@ -1411,10 +1515,14 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                         <tr class="hover:bg-[#F8F9FA] dark:hover:bg-white/[0.02]">
                                             <td class="py-3 px-2 text-xs text-[#5F6368] dark:text-slate-400 whitespace-nowrap"><?= date('d M, H:i', $cSec) ?></td>
                                             <td class="py-3 px-2">
-                                                <p class="font-medium text-[#202124] dark:text-white"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
-                                                <?php if (!empty($call['contact_name']) && $call['contact_name'] !== $call['client_phone']): ?>
-                                                    <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars($call['client_phone']) ?></p>
-                                                <?php endif; ?>
+                                                <button type="button"
+                                                        onclick="openOasisClientHistory('<?= htmlspecialchars((string) $call['client_phone'], ENT_QUOTES) ?>', '<?= htmlspecialchars((string) ($call['contact_name'] ?: $call['client_phone']), ENT_QUOTES) ?>')"
+                                                        class="text-left group">
+                                                    <p class="font-medium text-[#202124] dark:text-white group-hover:text-[#1A73E8] dark:group-hover:text-[#8AB4F8] group-hover:underline transition"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
+                                                    <?php if (!empty($call['contact_name']) && $call['contact_name'] !== $call['client_phone']): ?>
+                                                        <p class="text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars($call['client_phone']) ?></p>
+                                                    <?php endif; ?>
+                                                </button>
                                             </td>
                                             <td class="py-3 px-2 text-xs font-medium">
                                                 <span class="<?= $call['call_type'] === 'INCOMING' ? 'text-emerald-700 dark:text-emerald-400' : ($call['call_type'] === 'OUTGOING' ? 'text-[#C2410C] dark:text-[#FF9E44]' : 'text-rose-600 dark:text-rose-400') ?>">
@@ -1432,236 +1540,351 @@ foreach ($rtStmt->fetchAll() as $rr) {
                 </div>
 
             <?php elseif ($activeTab === 'reports'): ?>
-                <!-- Full Searchable, Custom-Date Filterable Reports Tab with Summary & PDF Export -->
-                <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 space-y-5">
-                    <form method="GET" action="/" id="reportsFilterForm" class="space-y-3">
-                        <input type="hidden" name="tab" value="reports">
-                        <input type="hidden" name="filter" value="<?= htmlspecialchars($reportFilter) ?>">
+                <?php
+                $reportDatePresets = [
+                    'today' => 'Today',
+                    'last_7_days' => '7D',
+                    'last_30_days' => '30D',
+                    'last_90_days' => '90D',
+                    'all' => 'All',
+                ];
+                ?>
+                <!-- Full Searchable, Custom-Date Filterable Reports Tab with Top Clients, Sorting & Click-to-History -->
+                <div class="space-y-5">
+                    <!-- Exact Clean Date Filter Row (Today | 7D | 30D | 90D | All | Custom) -->
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <?php foreach ($reportDatePresets as $rKey => $rLabel):
+                                $rUrl = '/?' . oasisBuildQuery([
+                                    'tab' => 'reports',
+                                    'range' => $rKey,
+                                    'filter' => $reportFilter,
+                                    'sort' => $reportSort,
+                                    'top_by' => $topClientsMode,
+                                    'agent_id' => $agentFilterId,
+                                    'q' => $searchQuery,
+                                ]);
+                                $isCurRange = ($dateScope === $rKey) || ($rKey === 'last_7_days' && $dateScope === 'last_week');
+                            ?>
+                                <a href="<?= htmlspecialchars($rUrl) ?>"
+                                   class="px-4 py-2 rounded-xl text-sm font-medium border transition <?= $isCurRange
+                                       ? 'bg-[#5B9A3D] border-[#5B9A3D] text-white shadow-sm'
+                                       : 'bg-white dark:bg-[#1B1F27] border-[#E5E7EB] dark:border-[#2D333E] text-[#1F2937] dark:text-slate-200 hover:bg-[#F8F9FA] dark:hover:bg-white/5' ?>">
+                                    <?= $rLabel ?>
+                                </a>
+                            <?php endforeach; ?>
 
-                        <div class="flex flex-wrap items-center gap-3">
-                            <input type="text" name="q" value="<?= htmlspecialchars($searchQuery) ?>" placeholder="Search caller, phone, agent, disposition, or note..."
-                                   class="flex-1 min-w-[220px] rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-4 py-2 text-sm">
+                            <button type="button" onclick="toggleDateCustomPanel('reportCustomDateRow')"
+                                    class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium border transition <?= $dateScope === 'custom'
+                                        ? 'bg-[#5B9A3D] border-[#5B9A3D] text-white shadow-sm'
+                                        : 'bg-white dark:bg-[#1B1F27] border-[#E5E7EB] dark:border-[#2D333E] text-[#1F2937] dark:text-slate-200 hover:bg-[#F8F9FA] dark:hover:bg-white/5' ?>">
+                                <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                                <span>Custom</span>
+                            </button>
+                        </div>
 
-                            <select name="range" id="reportRangeSelect" onchange="handleReportRangeChange(this.value)"
-                                    class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-sm font-semibold">
-                                <option value="all" <?= $dateScope === 'all' ? 'selected' : '' ?>>All Time</option>
-                                <option value="today" <?= $dateScope === 'today' ? 'selected' : '' ?>>Today</option>
-                                <option value="yesterday" <?= $dateScope === 'yesterday' ? 'selected' : '' ?>>Yesterday</option>
-                                <option value="last_7_days" <?= in_array($dateScope, ['last_7_days', 'last_week'], true) ? 'selected' : '' ?>>Last 7 Days</option>
-                                <option value="this_month" <?= $dateScope === 'this_month' ? 'selected' : '' ?>>This Month</option>
-                                <option value="last_30_days" <?= $dateScope === 'last_30_days' ? 'selected' : '' ?>>Last 30 Days</option>
-                                <option value="custom" <?= $dateScope === 'custom' ? 'selected' : '' ?>>Custom Date Range</option>
-                            </select>
-
-                            <?php if (count($agents) > 1): ?>
-                            <select name="agent_id" class="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-sm font-semibold">
-                                <option value="">All Agents</option>
-                                <?php foreach ($agents as $ag): ?>
-                                    <option value="<?= (int) $ag['id'] ?>" <?= $agentFilterId === (int) $ag['id'] ? 'selected' : '' ?>><?= htmlspecialchars($ag['name']) ?></option>
-                                <?php endforeach; ?>
-                            </select>
-                            <?php endif; ?>
-
-                            <button type="submit" class="px-4 py-2 rounded-xl bg-[#29B6F6] hover:bg-[#0288D1] text-white text-sm font-bold shadow-sm transition">Apply</button>
+                        <div class="flex items-center gap-2">
                             <a href="/reports/export-pdf?<?= htmlspecialchars($reportExportQuery) ?>" target="_blank"
-                               class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1A1D21] dark:bg-[#29B6F6] hover:bg-slate-800 dark:hover:bg-[#0288D1] text-white text-sm font-bold shadow-sm transition">
-                                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                               class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-semibold transition">
                                 Export PDF
                             </a>
                             <a href="/reports/export-csv?<?= htmlspecialchars($reportExportQuery) ?>"
-                               class="px-4 py-2 rounded-xl bg-[#F47F16] hover:bg-orange-600 text-white text-sm font-bold shadow-sm transition">Export CSV</a>
-                        </div>
-
-                        <!-- Custom Date Range Pickers -->
-                        <div id="reportCustomDateRow" class="<?= $dateScope === 'custom' ? 'flex' : 'hidden' ?> flex-wrap items-center gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-[#1A2232] border border-slate-200 dark:border-slate-700/70">
-                            <span class="text-xs font-extrabold uppercase tracking-wider text-[#F47F16]">Custom Range:</span>
-                            <div class="flex items-center gap-2">
-                                <label class="text-xs font-semibold text-slate-500">From</label>
-                                <input type="date" name="date_from" value="<?= htmlspecialchars($dateFromValue) ?>"
-                                       onchange="document.getElementById('reportRangeSelect').value='custom'"
-                                       class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-semibold">
-                            </div>
-                            <div class="flex items-center gap-2">
-                                <label class="text-xs font-semibold text-slate-500">To</label>
-                                <input type="date" name="date_to" value="<?= htmlspecialchars($dateToValue) ?>"
-                                       onchange="document.getElementById('reportRangeSelect').value='custom'"
-                                       class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-semibold">
-                            </div>
-                            <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-[#F47F16] hover:bg-orange-600 text-white text-xs font-bold transition">Apply Custom Dates</button>
-                        </div>
-                    </form>
-
-                    <!-- Live Filtered Report Summary Strip -->
-                    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-                        <div class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232] border border-slate-200/70 dark:border-slate-700/60">
-                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['total_calls'] ?></div>
-                            <div class="text-[11px] font-semibold text-slate-500">Total • <?= htmlspecialchars((string) $reportMetrics['call_duration']) ?></div>
-                        </div>
-                        <div class="p-3 rounded-xl bg-emerald-50/75 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20">
-                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['incoming'] ?></div>
-                            <div class="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">&#8601; Incoming • <?= htmlspecialchars($reportIncomingDur) ?></div>
-                        </div>
-                        <div class="p-3 rounded-xl bg-orange-50/75 dark:bg-orange-500/10 border border-orange-200/80 dark:border-orange-500/20">
-                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['outgoing'] ?></div>
-                            <div class="text-[11px] font-bold text-amber-700 dark:text-[#F47F16]">&#8598; Outgoing • <?= htmlspecialchars($reportOutgoingDur) ?></div>
-                        </div>
-                        <div class="p-3 rounded-xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20">
-                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['missed'] ?> / <?= (int) $reportMetrics['rejected'] ?></div>
-                            <div class="text-[11px] font-bold text-rose-700 dark:text-rose-400">Missed / Rejected</div>
-                        </div>
-                        <div class="p-3 rounded-xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20">
-                            <div class="text-lg font-extrabold text-[#1A1D21] dark:text-white"><?= (int) $reportMetrics['never_attended'] ?> / <?= (int) $reportMetrics['not_pickup_by_client'] ?></div>
-                            <div class="text-[11px] font-bold text-rose-700 dark:text-rose-400">Never Att. / Not Pickup</div>
+                               class="px-3.5 py-2 rounded-xl border border-[#E5E7EB] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] hover:bg-[#F8F9FA] dark:hover:bg-white/5 text-xs font-semibold text-[#3C4043] dark:text-slate-200 transition">
+                                CSV
+                            </a>
                         </div>
                     </div>
 
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div class="flex flex-wrap gap-2 text-xs">
-                            <?php
-                            $reportPills = [
-                                'all' => 'All Calls',
-                                'incoming' => 'Incoming',
-                                'outgoing' => 'Outgoing',
-                                'missed' => 'Missed',
-                                'rejected' => 'Rejected',
-                                'never_attended' => 'Never Attended',
-                                'not_pickup' => 'Not Pickup by Client',
-                                'connected' => 'Connected',
-                            ];
-                            foreach ($reportPills as $k => $lbl):
-                                $pillQuery = oasisBuildQuery([
+                    <div class="rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 space-y-5">
+                        <form method="GET" action="/" id="reportsFilterForm" class="space-y-3">
+                            <input type="hidden" name="tab" value="reports">
+                            <input type="hidden" name="filter" value="<?= htmlspecialchars($reportFilter) ?>">
+                            <input type="hidden" name="range" id="reportRangeHidden" value="<?= htmlspecialchars($dateScope) ?>">
+                            <input type="hidden" name="top_by" value="<?= htmlspecialchars($topClientsMode) ?>">
+
+                            <div class="flex flex-wrap items-center gap-2.5">
+                                <input type="text" name="q" value="<?= htmlspecialchars($searchQuery) ?>" placeholder="Search caller, phone, agent, disposition, or note..."
+                                       class="flex-1 min-w-[200px] rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2 text-sm">
+
+                                <select name="sort" onchange="this.form.submit()"
+                                        class="rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-semibold">
+                                    <option value="latest" <?= $reportSort === 'latest' ? 'selected' : '' ?>>Sort: Latest First</option>
+                                    <option value="duration_desc" <?= $reportSort === 'duration_desc' ? 'selected' : '' ?>>Sort: Longest Call Duration</option>
+                                    <option value="client_calls" <?= $reportSort === 'client_calls' ? 'selected' : '' ?>>Sort: Highest Client Calls</option>
+                                    <option value="client_duration" <?= $reportSort === 'client_duration' ? 'selected' : '' ?>>Sort: Highest Client Duration</option>
+                                    <option value="duration_asc" <?= $reportSort === 'duration_asc' ? 'selected' : '' ?>>Sort: Shortest Duration</option>
+                                </select>
+
+                                <?php if (count($agents) > 1): ?>
+                                    <select name="agent_id" onchange="this.form.submit()" class="rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-semibold">
+                                        <option value="">All Phones</option>
+                                        <?php foreach ($agents as $ag): ?>
+                                            <option value="<?= (int) $ag['id'] ?>" <?= $agentFilterId === (int) $ag['id'] ? 'selected' : '' ?>><?= htmlspecialchars($ag['name']) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                <?php endif; ?>
+
+                                <button type="submit" class="px-4 py-2 rounded-xl bg-[#202124] dark:bg-white text-white dark:text-[#202124] text-xs font-semibold transition">Search</button>
+                            </div>
+
+                            <!-- Inline Collapsible Custom Date Range Pickers -->
+                            <div id="reportCustomDateRow" class="<?= $dateScope === 'custom' ? 'flex' : 'hidden' ?> flex-wrap items-center gap-3 p-3.5 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E]">
+                                <span class="text-xs font-semibold text-[#5F6368] dark:text-slate-300">Custom Range:</span>
+                                <div class="flex items-center gap-2">
+                                    <label class="text-xs text-[#5F6368]">From</label>
+                                    <input type="date" name="date_from" value="<?= htmlspecialchars($dateFromValue) ?>"
+                                           onchange="document.getElementById('reportRangeHidden').value='custom'"
+                                           class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] px-3 py-1.5 text-xs">
+                                </div>
+                                <div class="flex items-center gap-2">
+                                    <label class="text-xs text-[#5F6368]">To</label>
+                                    <input type="date" name="date_to" value="<?= htmlspecialchars($dateToValue) ?>"
+                                           onchange="document.getElementById('reportRangeHidden').value='custom'"
+                                           class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-white dark:bg-[#1B1F27] px-3 py-1.5 text-xs">
+                                </div>
+                                <button type="submit" onclick="document.getElementById('reportRangeHidden').value='custom'"
+                                        class="px-3.5 py-1.5 rounded-lg bg-[#5B9A3D] hover:bg-emerald-700 text-white text-xs font-semibold transition">Apply Custom Dates</button>
+                            </div>
+                        </form>
+
+                        <!-- Live Filtered Report Summary Strip -->
+                        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                            <div class="p-3 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E]">
+                                <div class="text-lg font-bold text-[#202124] dark:text-white"><?= (int) $reportMetrics['total_calls'] ?></div>
+                                <div class="text-[11px] font-medium text-[#5F6368]">Total • <?= htmlspecialchars((string) $reportMetrics['call_duration']) ?></div>
+                            </div>
+                            <div class="p-3 rounded-xl bg-emerald-50/75 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20">
+                                <div class="text-lg font-bold text-[#202124] dark:text-white"><?= (int) $reportMetrics['incoming'] ?></div>
+                                <div class="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">&#8601; Incoming • <?= htmlspecialchars($reportIncomingDur) ?></div>
+                            </div>
+                            <div class="p-3 rounded-xl bg-orange-50/75 dark:bg-orange-500/10 border border-orange-200/80 dark:border-orange-500/20">
+                                <div class="text-lg font-bold text-[#202124] dark:text-white"><?= (int) $reportMetrics['outgoing'] ?></div>
+                                <div class="text-[11px] font-semibold text-amber-700 dark:text-[#F47F16]">&#8598; Outgoing • <?= htmlspecialchars($reportOutgoingDur) ?></div>
+                            </div>
+                            <div class="p-3 rounded-xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20">
+                                <div class="text-lg font-bold text-[#202124] dark:text-white"><?= (int) $reportMetrics['missed'] ?> / <?= (int) $reportMetrics['rejected'] ?></div>
+                                <div class="text-[11px] font-semibold text-rose-700 dark:text-rose-400">Missed / Rejected</div>
+                            </div>
+                            <div class="p-3 rounded-xl bg-rose-50/75 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20">
+                                <div class="text-lg font-bold text-[#202124] dark:text-white"><?= (int) $reportMetrics['never_attended'] ?> / <?= (int) $reportMetrics['not_pickup_by_client'] ?></div>
+                                <div class="text-[11px] font-semibold text-rose-700 dark:text-rose-400">Never Att. / Not Pickup</div>
+                            </div>
+                        </div>
+
+                        <!-- Inline Top Clients Panel (Highest Calls & Longest Call Duration — Right Inside Call Reports!) -->
+                        <?php if (!empty($topClientsData['top'])): ?>
+                            <div class="rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] p-4 space-y-3">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                        <h3 class="text-xs font-semibold text-[#202124] dark:text-white">
+                                            Top Clients (<?= (int) $topClientsData['total_unique'] ?> unique in <?= htmlspecialchars($activeWindow['label']) ?>)
+                                        </h3>
+                                        <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Click any client to inspect their full call history</p>
+                                    </div>
+                                    <div class="inline-flex items-center gap-1 rounded-lg bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-0.5 text-xs">
+                                        <?php
+                                        $topCallsUrl = '/?' . oasisBuildQuery([
+                                            'tab' => 'reports', 'range' => $dateScope,
+                                            'date_from' => $dateScope === 'custom' ? $activeWindow['date_from'] : '',
+                                            'date_to' => $dateScope === 'custom' ? $activeWindow['date_to'] : '',
+                                            'filter' => $reportFilter, 'sort' => $reportSort,
+                                            'top_by' => 'calls', 'agent_id' => $agentFilterId, 'q' => $searchQuery,
+                                        ]);
+                                        $topDurUrl = '/?' . oasisBuildQuery([
+                                            'tab' => 'reports', 'range' => $dateScope,
+                                            'date_from' => $dateScope === 'custom' ? $activeWindow['date_from'] : '',
+                                            'date_to' => $dateScope === 'custom' ? $activeWindow['date_to'] : '',
+                                            'filter' => $reportFilter, 'sort' => $reportSort,
+                                            'top_by' => 'duration', 'agent_id' => $agentFilterId, 'q' => $searchQuery,
+                                        ]);
+                                        ?>
+                                        <a href="<?= htmlspecialchars($topCallsUrl) ?>"
+                                           class="px-2.5 py-1 rounded-md font-medium transition <?= $topClientsMode === 'calls' ? 'bg-[#5B9A3D] text-white' : 'text-[#5F6368] dark:text-slate-300 hover:bg-[#F1F3F4] dark:hover:bg-white/5' ?>">
+                                            Most Calls
+                                        </a>
+                                        <a href="<?= htmlspecialchars($topDurUrl) ?>"
+                                           class="px-2.5 py-1 rounded-md font-medium transition <?= $topClientsMode === 'duration' ? 'bg-[#5B9A3D] text-white' : 'text-[#5F6368] dark:text-slate-300 hover:bg-[#F1F3F4] dark:hover:bg-white/5' ?>">
+                                            Longest Duration
+                                        </a>
+                                    </div>
+                                </div>
+
+                                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                                    <?php foreach (array_slice($topClientsData['top'], 0, 6) as $idx => $tc): ?>
+                                        <button type="button"
+                                                onclick="openOasisClientHistory('<?= htmlspecialchars((string) $tc['client_phone'], ENT_QUOTES) ?>', '<?= htmlspecialchars((string) $tc['contact_name'], ENT_QUOTES) ?>')"
+                                                class="text-left rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] hover:border-[#1A73E8] p-3 flex items-center justify-between gap-2 transition">
+                                            <div class="min-w-0">
+                                                <div class="flex items-center gap-1.5">
+                                                    <span class="w-5 h-5 rounded-full bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-[10px] font-bold flex items-center justify-center shrink-0"><?= $idx + 1 ?></span>
+                                                    <p class="text-xs font-semibold text-[#202124] dark:text-white truncate"><?= htmlspecialchars((string) $tc['contact_name']) ?></p>
+                                                </div>
+                                                <p class="text-[11px] text-[#5F6368] dark:text-slate-400 truncate mt-0.5"><?= htmlspecialchars((string) $tc['client_phone']) ?></p>
+                                            </div>
+                                            <div class="text-right shrink-0">
+                                                <p class="text-xs font-bold text-[#202124] dark:text-white"><?= (int) $tc['total_calls'] ?> calls</p>
+                                                <p class="text-[11px] font-medium text-emerald-600 dark:text-emerald-400"><?= htmlspecialchars(PortalEngine::formatDuration((int) $tc['total_duration_seconds'])) ?></p>
+                                            </div>
+                                        </button>
+                                    <?php endforeach; ?>
+                                </div>
+                            </div>
+                        <?php endif; ?>
+
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex flex-wrap gap-1.5 text-xs">
+                                <?php
+                                $reportPills = [
+                                    'all' => 'All Calls',
+                                    'incoming' => 'Incoming',
+                                    'outgoing' => 'Outgoing',
+                                    'missed' => 'Missed',
+                                    'rejected' => 'Rejected',
+                                    'never_attended' => 'Never Attended',
+                                    'not_pickup' => 'Not Pickup',
+                                    'connected' => 'Connected',
+                                    'recordings' => 'Recordings',
+                                ];
+                                foreach ($reportPills as $k => $lbl):
+                                    $pillQuery = oasisBuildQuery([
+                                        'tab' => 'reports',
+                                        'range' => $dateScope,
+                                        'date_from' => $dateScope === 'custom' ? $activeWindow['date_from'] : '',
+                                        'date_to' => $dateScope === 'custom' ? $activeWindow['date_to'] : '',
+                                        'filter' => $k,
+                                        'sort' => $reportSort,
+                                        'top_by' => $topClientsMode,
+                                        'agent_id' => $agentFilterId,
+                                        'q' => $searchQuery,
+                                    ]);
+                                ?>
+                                    <a href="/?<?= htmlspecialchars($pillQuery) ?>"
+                                       class="px-3 py-1.5 rounded-lg font-medium transition <?= $reportFilter === $k
+                                           ? 'bg-[#1A73E8] text-white'
+                                           : 'bg-[#F8F9FA] dark:bg-[#13161B] text-[#5F6368] dark:text-slate-300 hover:bg-[#F1F3F4] dark:hover:bg-white/10' ?>">
+                                        <?= $lbl ?>
+                                    </a>
+                                <?php endforeach; ?>
+                            </div>
+
+                            <div class="text-xs text-[#5F6368] dark:text-slate-400">
+                                Period: <strong class="text-[#202124] dark:text-white"><?= htmlspecialchars($activeWindow['label']) ?></strong> (<?= htmlspecialchars($activeWindow['subtitle']) ?>)
+                            </div>
+                        </div>
+
+                        <?php
+                        $displayRows = $showAllReportRows ? $filteredReportRows : array_slice($filteredReportRows, 0, 250);
+                        ?>
+                        <div class="overflow-x-auto">
+                            <table class="w-full text-left border-collapse text-sm">
+                                <thead>
+                                    <tr class="border-b border-[#E8EAED] dark:border-[#2D333E] text-xs uppercase text-[#5F6368] dark:text-slate-400">
+                                        <th class="py-3 px-3">Date &amp; Time</th>
+                                        <th class="py-3 px-3">Client / Phone</th>
+                                        <th class="py-3 px-3">Type</th>
+                                        <th class="py-3 px-3">Duration</th>
+                                        <th class="py-3 px-3">SIM / Agent</th>
+                                        <th class="py-3 px-3">Disposition / Note</th>
+                                        <th class="py-3 px-3">Status</th>
+                                        <th class="py-3 px-3">Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-[#F1F3F4] dark:divide-[#2D333E]">
+                                    <?php if (empty($displayRows)): ?>
+                                        <tr><td colspan="8" class="py-10 text-center text-slate-400">No calls match your selected date range and filters.</td></tr>
+                                    <?php else: ?>
+                                        <?php foreach ($displayRows as $call):
+                                            $cSec = oasisCallTimestampSec($call);
+                                            $cKey = trim((string) ($call['normalized_phone'] ?? '')) ?: trim((string) ($call['client_phone'] ?? ''));
+                                            $cStat = $topClientsData['map'][$cKey] ?? null;
+                                        ?>
+                                            <tr class="hover:bg-[#F8F9FA] dark:hover:bg-white/[0.02]">
+                                                <td class="py-3 px-3 text-xs whitespace-nowrap">
+                                                    <p class="font-semibold text-[#202124] dark:text-white"><?= date('d M Y', $cSec) ?></p>
+                                                    <p class="text-[11px] text-[#5F6368]"><?= date('H:i:s', $cSec) ?></p>
+                                                </td>
+                                                <td class="py-3 px-3">
+                                                    <button type="button"
+                                                            onclick="openOasisClientHistory('<?= htmlspecialchars((string) $call['client_phone'], ENT_QUOTES) ?>', '<?= htmlspecialchars((string) ($call['contact_name'] ?: $call['client_phone']), ENT_QUOTES) ?>')"
+                                                            class="text-left group">
+                                                        <p class="font-semibold text-[#202124] dark:text-white group-hover:text-[#1A73E8] dark:group-hover:text-[#8AB4F8] group-hover:underline transition"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
+                                                        <p class="text-xs text-[#5F6368] dark:text-slate-400">
+                                                            <?= htmlspecialchars($call['client_phone']) ?>
+                                                            <?php if ($cStat && $cStat['total_calls'] > 1): ?>
+                                                                <span class="ml-1 px-1.5 py-0.5 rounded bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-[10px] font-semibold"><?= (int) $cStat['total_calls'] ?> calls</span>
+                                                            <?php endif; ?>
+                                                        </p>
+                                                    </button>
+                                                </td>
+                                                <td class="py-3 px-3">
+                                                    <span class="px-2.5 py-1 rounded-md text-xs font-bold <?= $call['call_type'] === 'INCOMING' ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : ($call['call_type'] === 'OUTGOING' ? 'bg-orange-500/15 text-[#F47F16]' : 'bg-rose-500/15 text-rose-500') ?>">
+                                                        <?= htmlspecialchars($call['call_type']) ?>
+                                                    </span>
+                                                </td>
+                                                <td class="py-3 px-3 font-medium whitespace-nowrap"><?= htmlspecialchars(PortalEngine::formatDuration((int) $call['duration_seconds'])) ?></td>
+                                                <td class="py-3 px-3 text-xs text-[#5F6368] dark:text-slate-400"><?= htmlspecialchars($call['sim_slot_label']) ?> • <?= htmlspecialchars($call['agent_name'] ?: 'Agent') ?></td>
+                                                <td class="py-3 px-3 text-xs">
+                                                    <?php if (!empty($call['disposition_tag'])): ?>
+                                                        <span class="px-2 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] font-bold"><?= htmlspecialchars($call['disposition_tag']) ?></span>
+                                                    <?php endif; ?>
+                                                    <?php if (!empty($call['note'])): ?>
+                                                        <p class="text-[#5F6368] dark:text-slate-400 mt-0.5"><?= htmlspecialchars($call['note']) ?></p>
+                                                    <?php endif; ?>
+                                                    <?php if (!empty($call['cloud_recording_url']) && strpos((string) $call['cloud_recording_url'], '/recordings/') === 0): ?>
+                                                        <div class="mt-1.5">
+                                                            <audio controls preload="none" src="<?= htmlspecialchars((string) $call['cloud_recording_url']) ?>" class="h-8 max-w-[210px]"></audio>
+                                                        </div>
+                                                    <?php endif; ?>
+                                                </td>
+                                                <td class="py-3 px-3 text-xs font-bold whitespace-nowrap">
+                                                    <?= (int) $call['is_resolved'] === 1 ? '<span class="text-emerald-500">Resolved</span>' : '<span class="text-rose-500">Never Attended</span>' ?>
+                                                </td>
+                                                <td class="py-3 px-3 text-xs">
+                                                    <div class="flex items-center gap-1.5">
+                                                        <button type="button"
+                                                                onclick="openOasisClientHistory('<?= htmlspecialchars((string) $call['client_phone'], ENT_QUOTES) ?>', '<?= htmlspecialchars((string) ($call['contact_name'] ?: $call['client_phone']), ENT_QUOTES) ?>')"
+                                                                class="px-2.5 py-1 rounded-lg bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] font-semibold hover:bg-[#1A73E8] hover:text-white transition">
+                                                            History
+                                                        </button>
+                                                        <?php if ((int) $call['is_resolved'] === 0): ?>
+                                                            <form method="POST" action="/calls/resolve">
+                                                                <input type="hidden" name="normalized_phone" value="<?= htmlspecialchars($call['normalized_phone']) ?>">
+                                                                <input type="hidden" name="redirect_tab" value="reports">
+                                                                <button type="submit" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold hover:bg-emerald-500 hover:text-white transition">Resolve</button>
+                                                            </form>
+                                                        <?php endif; ?>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    <?php endif; ?>
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <?php if (count($filteredReportRows) > 0): ?>
+                        <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#F1F3F4] dark:border-[#2D333E] text-xs text-[#5F6368]">
+                            <span>Showing <strong><?= count($displayRows) ?></strong> of <strong><?= count($filteredReportRows) ?></strong> matching calls</span>
+                            <?php if (!$showAllReportRows && count($filteredReportRows) > 250):
+                                $showAllUrl = '/?' . oasisBuildQuery([
                                     'tab' => 'reports',
                                     'range' => $dateScope,
                                     'date_from' => $dateScope === 'custom' ? $activeWindow['date_from'] : '',
                                     'date_to' => $dateScope === 'custom' ? $activeWindow['date_to'] : '',
-                                    'filter' => $k,
+                                    'filter' => $reportFilter,
+                                    'sort' => $reportSort,
+                                    'top_by' => $topClientsMode,
                                     'agent_id' => $agentFilterId,
                                     'q' => $searchQuery,
+                                    'limit' => 'all',
                                 ]);
                             ?>
-                                <a href="/?<?= htmlspecialchars($pillQuery) ?>"
-                                   class="px-3 py-1.5 rounded-lg font-bold transition <?= $reportFilter === $k
-                                       ? 'bg-[#29B6F6] text-white'
-                                       : 'bg-slate-100 dark:bg-[#1A2232] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700' ?>">
-                                    <?= $lbl ?>
-                                </a>
-                            <?php endforeach; ?>
+                                <a href="<?= htmlspecialchars($showAllUrl) ?>" class="font-semibold text-[#1A73E8] dark:text-[#8AB4F8] hover:underline">Show all <?= count($filteredReportRows) ?> rows &rarr;</a>
+                            <?php endif; ?>
                         </div>
-
-                        <div class="text-xs text-slate-500 dark:text-slate-400">
-                            Period: <strong class="text-[#1A1D21] dark:text-white"><?= htmlspecialchars($activeWindow['label']) ?></strong> (<?= htmlspecialchars($activeWindow['subtitle']) ?>)
-                        </div>
-                    </div>
-
-                    <?php
-                    $displayRows = $showAllReportRows ? $filteredReportRows : array_slice($filteredReportRows, 0, 250);
-                    ?>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-left border-collapse text-sm">
-                            <thead>
-                                <tr class="border-b border-slate-200 dark:border-slate-800 text-xs uppercase text-slate-400">
-                                    <th class="py-3 px-3">Date &amp; Time</th>
-                                    <th class="py-3 px-3">Client / Phone</th>
-                                    <th class="py-3 px-3">Type</th>
-                                    <th class="py-3 px-3">Duration</th>
-                                    <th class="py-3 px-3">SIM / Agent</th>
-                                    <th class="py-3 px-3">Disposition / Note</th>
-                                    <th class="py-3 px-3">Status</th>
-                                    <th class="py-3 px-3">Action</th>
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                                <?php if (empty($displayRows)): ?>
-                                    <tr><td colspan="8" class="py-10 text-center text-slate-400">No calls match your selected date range and filters.</td></tr>
-                                <?php else: ?>
-                                    <?php foreach ($displayRows as $call):
-                                        $cSec = oasisCallTimestampSec($call);
-                                    ?>
-                                        <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                                            <td class="py-3 px-3 text-xs whitespace-nowrap">
-                                                <p class="font-semibold text-[#1A1D21] dark:text-white"><?= date('d M Y', $cSec) ?></p>
-                                                <p class="text-[11px] text-slate-400"><?= date('H:i:s', $cSec) ?></p>
-                                            </td>
-                                            <td class="py-3 px-3">
-                                                <p class="font-semibold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($call['contact_name'] ?: $call['client_phone']) ?></p>
-                                                <p class="text-xs text-slate-500"><?= htmlspecialchars($call['client_phone']) ?></p>
-                                            </td>
-                                            <td class="py-3 px-3">
-                                                <span class="px-2.5 py-1 rounded-md text-xs font-bold <?= $call['call_type'] === 'INCOMING' ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : ($call['call_type'] === 'OUTGOING' ? 'bg-orange-500/15 text-[#F47F16]' : 'bg-rose-500/15 text-rose-500') ?>">
-                                                    <?= htmlspecialchars($call['call_type']) ?>
-                                                </span>
-                                            </td>
-                                            <td class="py-3 px-3 font-medium whitespace-nowrap"><?= htmlspecialchars(PortalEngine::formatDuration((int) $call['duration_seconds'])) ?></td>
-                                            <td class="py-3 px-3 text-xs text-slate-500"><?= htmlspecialchars($call['sim_slot_label']) ?> • <?= htmlspecialchars($call['agent_name'] ?: 'Agent') ?></td>
-                                            <td class="py-3 px-3 text-xs">
-                                                <?php if (!empty($call['disposition_tag'])): ?>
-                                                    <span class="px-2 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] font-bold"><?= htmlspecialchars($call['disposition_tag']) ?></span>
-                                                <?php endif; ?>
-                                                <?php if (!empty($call['note'])): ?>
-                                                    <p class="text-slate-500 dark:text-slate-400 mt-0.5"><?= htmlspecialchars($call['note']) ?></p>
-                                                <?php endif; ?>
-                                                <?php if (!empty($call['cloud_recording_url']) && strpos((string) $call['cloud_recording_url'], '/recordings/') === 0): ?>
-                                                    <div class="mt-1.5">
-                                                        <audio controls preload="none" src="<?= htmlspecialchars((string) $call['cloud_recording_url']) ?>" class="h-8 max-w-[210px]"></audio>
-                                                    </div>
-                                                <?php endif; ?>
-                                            </td>
-                                            <td class="py-3 px-3 text-xs font-bold whitespace-nowrap">
-                                                <?= (int) $call['is_resolved'] === 1 ? '<span class="text-emerald-500">Resolved</span>' : '<span class="text-rose-500">Never Attended</span>' ?>
-                                            </td>
-                                            <td class="py-3 px-3 text-xs">
-                                                <?php if ((int) $call['is_resolved'] === 0): ?>
-                                                    <form method="POST" action="/calls/resolve">
-                                                        <input type="hidden" name="normalized_phone" value="<?= htmlspecialchars($call['normalized_phone']) ?>">
-                                                        <input type="hidden" name="redirect_tab" value="reports">
-                                                        <button type="submit" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold hover:bg-emerald-500 hover:text-white transition">Resolve</button>
-                                                    </form>
-                                                <?php else: ?>
-                                                    <span class="text-slate-400">—</span>
-                                                <?php endif; ?>
-                                            </td>
-                                        </tr>
-                                    <?php endforeach; ?>
-                                <?php endif; ?>
-                            </tbody>
-                        </table>
-                    </div>
-
-                    <?php if (count($filteredReportRows) > 0): ?>
-                    <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500">
-                        <span>Showing <strong><?= count($displayRows) ?></strong> of <strong><?= count($filteredReportRows) ?></strong> matching calls</span>
-                        <?php if (!$showAllReportRows && count($filteredReportRows) > 250):
-                            $showAllUrl = '/?' . oasisBuildQuery([
-                                'tab' => 'reports',
-                                'range' => $dateScope,
-                                'date_from' => $dateScope === 'custom' ? $activeWindow['date_from'] : '',
-                                'date_to' => $dateScope === 'custom' ? $activeWindow['date_to'] : '',
-                                'filter' => $reportFilter,
-                                'agent_id' => $agentFilterId,
-                                'q' => $searchQuery,
-                                'limit' => 'all',
-                            ]);
-                        ?>
-                            <a href="<?= htmlspecialchars($showAllUrl) ?>" class="font-bold text-[#0288D1] dark:text-[#29B6F6] hover:underline">Show all <?= count($filteredReportRows) ?> rows &rarr;</a>
                         <?php endif; ?>
                     </div>
-                    <?php endif; ?>
                 </div>
-
-                <script>
-                    function handleReportRangeChange(val) {
-                        const row = document.getElementById('reportCustomDateRow');
-                        if (!row) return;
-                        if (val === 'custom') {
-                            row.classList.remove('hidden');
-                            row.classList.add('flex');
-                        } else {
-                            row.classList.add('hidden');
-                            row.classList.remove('flex');
-                            document.getElementById('reportsFilterForm').submit();
-                        }
-                    }
-                </script>
 
             <?php elseif ($activeTab === 'missed'): ?>
                 <!-- Never Attended Recovery Queue -->
@@ -1685,7 +1908,11 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                 <div class="p-4 rounded-xl bg-slate-50 dark:bg-[#1A2232] border border-rose-500/20 flex items-center justify-between gap-4">
                                     <div>
                                         <div class="flex items-center gap-2">
-                                            <p class="font-bold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($grp['contact_name'] ?: $grp['client_phone']) ?></p>
+                                            <button type="button"
+                                                    onclick="openOasisClientHistory('<?= htmlspecialchars((string) $grp['client_phone'], ENT_QUOTES) ?>', '<?= htmlspecialchars((string) ($grp['contact_name'] ?: $grp['client_phone']), ENT_QUOTES) ?>')"
+                                                    class="font-bold text-[#1A1D21] dark:text-white hover:text-[#1A73E8] hover:underline text-left">
+                                                <?= htmlspecialchars($grp['contact_name'] ?: $grp['client_phone']) ?>
+                                            </button>
                                             <span class="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold"><?= $grp['count'] ?> missed</span>
                                         </div>
                                         <p class="text-xs text-slate-500 mt-0.5"><?= htmlspecialchars($grp['client_phone']) ?> • <?= htmlspecialchars($grp['sim_slot_label']) ?> • <?= htmlspecialchars($grp['agent_name'] ?: 'Agent') ?></p>
@@ -2349,6 +2576,43 @@ foreach ($rtStmt->fetchAll() as $rr) {
         </div>
     </div>
 
+    <!-- Click-to-View Client Call History Drawer/Modal -->
+    <div id="oasisClientHistoryModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-end" onclick="if(event.target===this) closeOasisClientHistory()">
+        <div class="w-full max-w-lg h-full bg-white dark:bg-[#1B1F27] border-l border-[#E8EAED] dark:border-[#2D333E] shadow-2xl flex flex-col">
+            <div class="p-5 border-b border-[#E8EAED] dark:border-[#2D333E] flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                    <p class="text-[11px] font-semibold uppercase tracking-wider text-[#5B9A3D]">Client Call History</p>
+                    <h3 id="chModalName" class="text-lg font-bold text-[#202124] dark:text-white truncate mt-0.5">Loading...</h3>
+                    <p id="chModalPhone" class="text-xs font-mono text-[#5F6368] dark:text-slate-400 mt-0.5"></p>
+                </div>
+                <button type="button" onclick="closeOasisClientHistory()" class="w-8 h-8 rounded-full hover:bg-[#F1F3F4] dark:hover:bg-white/10 text-[#5F6368] dark:text-slate-300 flex items-center justify-center text-xl shrink-0">&times;</button>
+            </div>
+
+            <div class="p-4 border-b border-[#F1F3F4] dark:border-[#2D333E] flex flex-wrap items-center gap-2">
+                <a id="chCallBtn" href="#" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#5B9A3D] hover:bg-emerald-700 text-white text-xs font-semibold transition">
+                    &#128222; Call Now
+                </a>
+                <a id="chWaBtn" href="#" target="_blank" rel="noopener" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DADCE0] dark:border-[#2D333E] hover:bg-[#F8F9FA] dark:hover:bg-white/5 text-xs font-semibold text-[#202124] dark:text-slate-200 transition">
+                    WhatsApp
+                </a>
+                <a id="chFilterReportsBtn" href="#" class="ml-auto text-xs font-medium text-[#1A73E8] dark:text-[#8AB4F8] hover:underline">
+                    Open in Reports &rarr;
+                </a>
+            </div>
+
+            <div id="chStatsGrid" class="grid grid-cols-4 gap-2 p-4 bg-[#F8F9FA] dark:bg-[#13161B] border-b border-[#E8EAED] dark:border-[#2D333E] text-center text-xs">
+                <div><p id="chStatTotal" class="text-base font-bold text-[#202124] dark:text-white">—</p><p class="text-[10px] text-[#5F6368]">Calls</p></div>
+                <div><p id="chStatDur" class="text-base font-bold text-[#1A73E8] dark:text-[#8AB4F8]">—</p><p class="text-[10px] text-[#5F6368]">Talk Time</p></div>
+                <div><p id="chStatInOut" class="text-base font-bold text-emerald-600 dark:text-emerald-400">—</p><p class="text-[10px] text-[#5F6368]">In / Out</p></div>
+                <div><p id="chStatMis" class="text-base font-bold text-rose-600 dark:text-rose-400">—</p><p class="text-[10px] text-[#5F6368]">Missed</p></div>
+            </div>
+
+            <div id="chTimelineBody" class="flex-1 overflow-y-auto p-4 space-y-2.5 text-xs">
+                <p class="text-center text-[#5F6368] py-8">Loading call history...</p>
+            </div>
+        </div>
+    </div>
+
     <!-- Clean Pairing QR Code Modal (Scannable by Oasis Calls Android App) -->
     <div id="oasisPairingQrModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4" onclick="if(event.target===this) closeOasisPairingQr()">
         <div class="w-full max-w-sm rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] shadow-2xl p-6 text-center space-y-4">
@@ -2377,6 +2641,95 @@ foreach ($rtStmt->fetchAll() as $rr) {
 
     <script>
         const OASIS_PORTAL_BASE_URL = <?= json_encode(rtrim($portalBaseUrl, '/') . '/') ?>;
+
+        function toggleDateCustomPanel(panelId) {
+            const el = document.getElementById(panelId);
+            if (!el) return;
+            if (el.classList.contains('hidden')) {
+                el.classList.remove('hidden');
+                el.classList.add('flex');
+            } else {
+                el.classList.add('hidden');
+                el.classList.remove('flex');
+            }
+        }
+
+        function oasisEscHtml(s) {
+            return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        }
+
+        async function openOasisClientHistory(phone, displayName) {
+            const modal = document.getElementById('oasisClientHistoryModal');
+            const nameEl = document.getElementById('chModalName');
+            const phoneEl = document.getElementById('chModalPhone');
+            const bodyEl = document.getElementById('chTimelineBody');
+            const callBtn = document.getElementById('chCallBtn');
+            const waBtn = document.getElementById('chWaBtn');
+            const repBtn = document.getElementById('chFilterReportsBtn');
+            if (!modal || !bodyEl) return;
+
+            const cleanPhone = String(phone || '').trim();
+            nameEl.textContent = displayName || cleanPhone || 'Client';
+            phoneEl.textContent = cleanPhone;
+            callBtn.href = 'tel:' + encodeURIComponent(cleanPhone);
+            let waDigits = cleanPhone.replace(/\D+/g, '');
+            if (waDigits.startsWith('0')) waDigits = '255' + waDigits.slice(1);
+            waBtn.href = 'https://wa.me/' + waDigits;
+            repBtn.href = '/?tab=reports&range=all&q=' + encodeURIComponent(cleanPhone);
+
+            document.getElementById('chStatTotal').textContent = '…';
+            document.getElementById('chStatDur').textContent = '…';
+            document.getElementById('chStatInOut').textContent = '…';
+            document.getElementById('chStatMis').textContent = '…';
+            bodyEl.innerHTML = '<p class="text-center text-[#5F6368] py-8">Loading call history...</p>';
+            modal.classList.remove('hidden');
+
+            try {
+                const resp = await fetch('/calls/client-history?phone=' + encodeURIComponent(cleanPhone), { credentials: 'same-origin' });
+                const data = await resp.json();
+                if (!resp.ok || data.status !== 'ok') {
+                    bodyEl.innerHTML = '<p class="text-center text-rose-500 py-8">Could not load call history.</p>';
+                    return;
+                }
+                nameEl.textContent = data.contact_name || displayName || cleanPhone;
+                phoneEl.textContent = data.client_phone || cleanPhone;
+                document.getElementById('chStatTotal').textContent = String(data.total_calls ?? 0);
+                document.getElementById('chStatDur').textContent = data.total_duration_formatted || '0s';
+                document.getElementById('chStatInOut').textContent = (data.incoming ?? 0) + ' / ' + (data.outgoing ?? 0);
+                document.getElementById('chStatMis').textContent = String(data.missed ?? 0);
+
+                const items = Array.isArray(data.calls) ? data.calls : [];
+                if (items.length === 0) {
+                    bodyEl.innerHTML = '<p class="text-center text-[#5F6368] py-8">No synced calls found for this number.</p>';
+                    return;
+                }
+
+                bodyEl.innerHTML = items.map(c => {
+                    const badgeCls = c.call_type === 'INCOMING'
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                        : (c.call_type === 'OUTGOING' ? 'bg-orange-500/15 text-[#C2410C] dark:text-[#F47F16]' : 'bg-rose-500/15 text-rose-600 dark:text-rose-400');
+                    const noteHtml = c.note ? '<p class="text-[11px] text-[#5F6368] dark:text-slate-400 mt-1">' + oasisEscHtml(c.note) + '</p>' : '';
+                    const dispHtml = c.disposition_tag ? '<span class="ml-1.5 px-1.5 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] text-[10px] font-semibold">' + oasisEscHtml(c.disposition_tag) + '</span>' : '';
+                    const audioHtml = c.recording_url ? '<div class="mt-2"><audio controls preload="none" src="' + oasisEscHtml(c.recording_url) + '" class="h-8 w-full"></audio></div>' : '';
+                    return '<div class="rounded-xl border border-[#E8EAED] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] p-3">'
+                        + '<div class="flex items-center justify-between gap-2">'
+                        + '<div><span class="px-2 py-0.5 rounded text-[10px] font-bold ' + badgeCls + '">' + oasisEscHtml(c.call_type) + '</span>' + dispHtml + '</div>'
+                        + '<span class="text-[11px] font-semibold text-[#202124] dark:text-white">' + oasisEscHtml(c.duration_formatted) + '</span>'
+                        + '</div>'
+                        + '<div class="flex items-center justify-between text-[11px] text-[#5F6368] dark:text-slate-400 mt-1.5">'
+                        + '<span>' + oasisEscHtml(c.date) + ' • ' + oasisEscHtml(c.time) + '</span>'
+                        + '<span>' + oasisEscHtml(c.agent_name) + '</span>'
+                        + '</div>'
+                        + noteHtml + audioHtml + '</div>';
+                }).join('');
+            } catch (e) {
+                bodyEl.innerHTML = '<p class="text-center text-rose-500 py-8">Network error loading history.</p>';
+            }
+        }
+
+        function closeOasisClientHistory() {
+            document.getElementById('oasisClientHistoryModal')?.classList.add('hidden');
+        }
 
         function buildOasisPairPayload(code) {
             return 'oasiscalls://pair?url=' + encodeURIComponent(OASIS_PORTAL_BASE_URL) + '&code=' + encodeURIComponent(String(code || '').trim());
