@@ -517,6 +517,9 @@ if ($method === 'POST' && $uri === '/users/toggle') {
     if ($targetId > 0 && $targetId !== (int) $currentUser['id']) {
         $pdo->prepare("UPDATE portal_users SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END, updated_at = ? WHERE id = ? AND tenant_id = ?")
             ->execute([$now, $targetId, $tenantId]);
+        if (function_exists('oasisRevokeAllUserRememberTokens')) {
+            oasisRevokeAllUserRememberTokens($pdo, $targetId);
+        }
         $_SESSION['flash_status'] = "Updated team user status.";
     }
     header('Location: /?tab=users');
@@ -533,6 +536,13 @@ if ($method === 'POST' && $uri === '/users/change-password') {
     } else {
         $pdo->prepare("UPDATE portal_users SET password_hash = ?, updated_at = ? WHERE id = ?")
             ->execute([password_hash($newPass, PASSWORD_DEFAULT), $now, $currentUser['id']]);
+        $hadRemember = !empty($_COOKIE['oasis_remember']);
+        if (function_exists('oasisRevokeAllUserRememberTokens')) {
+            oasisRevokeAllUserRememberTokens($pdo, (int) $currentUser['id']);
+        }
+        if ($hadRemember && function_exists('oasisIssueRememberToken')) {
+            oasisIssueRememberToken($pdo, (int) $currentUser['id']);
+        }
         $_SESSION['flash_status'] = 'Your password has been updated securely.';
     }
     header('Location: /?tab=users');

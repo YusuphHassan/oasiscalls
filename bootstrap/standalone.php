@@ -241,6 +241,17 @@ class PortalEngine
                 hit_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON security_rate_limits(bucket_hash, hit_at);
+
+            CREATE TABLE IF NOT EXISTS portal_remember_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                selector TEXT NOT NULL UNIQUE,
+                validator_hash TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                last_used_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_remember_user ON portal_remember_tokens(user_id);
         ");
 
         // Dynamic Subscription Plans table (editable from Super Admin)

@@ -131,6 +131,9 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
             $newState = ((int) $targetTenant['is_active'] === 1) ? 0 : 1;
             $pdo->prepare("UPDATE tenants SET is_active = ?, updated_at = ? WHERE id = ?")
                 ->execute([$newState, $now, $targetTenantId]);
+            if ($newState === 0 && function_exists('oasisRevokeTenantRememberTokens')) {
+                oasisRevokeTenantRememberTokens($pdo, $targetTenantId);
+            }
             $verb = $newState === 1 ? 'Activated' : 'Deactivated';
             $_SESSION['flash_status'] = "{$verb} account '{$targetTenant['name']}'.";
         }
@@ -196,6 +199,9 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
 
         $pdo->prepare("UPDATE portal_users SET password_hash = ?, updated_at = ? WHERE id = ?")
             ->execute([password_hash($newPassword, PASSWORD_DEFAULT), $now, $targetUserId]);
+        if (function_exists('oasisRevokeAllUserRememberTokens')) {
+            oasisRevokeAllUserRememberTokens($pdo, $targetUserId);
+        }
 
         $_SESSION['superadmin_reset_result'] = [
             'name' => $targetUser['name'],
@@ -214,6 +220,9 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
         if ($targetUserId > 0 && $targetUserId !== (int) $currentUser['id']) {
             $pdo->prepare("UPDATE portal_users SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END, updated_at = ? WHERE id = ?")
                 ->execute([$now, $targetUserId]);
+            if (function_exists('oasisRevokeAllUserRememberTokens')) {
+                oasisRevokeAllUserRememberTokens($pdo, $targetUserId);
+            }
             $_SESSION['flash_status'] = 'Updated user login access.';
         }
         header('Location: /?tab=sa_users');

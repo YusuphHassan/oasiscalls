@@ -4,17 +4,33 @@ declare(strict_types=1);
 
 use CallsCloudStandalone\PortalEngine;
 
+const OASIS_REMEMBER_COOKIE = 'oasis_remember';
+const OASIS_REMEMBER_TTL = 86400 * 365; // 365 days sliding — stays signed in until explicit logout
+
 function oasisStartSecureSession(): void
 {
     if (function_exists('oasisSendSecurityHeaders')) {
         oasisSendSecurityHeaders();
     }
     if (session_status() === PHP_SESSION_NONE) {
+        $sessionLifetime = 86400 * 30; // 30 days
         @ini_set('session.use_strict_mode', '1');
         @ini_set('session.use_only_cookies', '1');
+        @ini_set('session.gc_maxlifetime', (string) $sessionLifetime);
+        @ini_set('session.cookie_lifetime', (string) $sessionLifetime);
+
+        // Persist session files inside the persistent database directory (survives /tmp cleanup)
+        $sessionDir = dirname(__DIR__) . '/database/sessions';
+        if (!is_dir($sessionDir)) {
+            @mkdir($sessionDir, 0700, true);
+        }
+        if (is_dir($sessionDir) && is_writable($sessionDir)) {
+            @session_save_path($sessionDir);
+        }
+
         $isSecure = function_exists('oasisIsHttpsRequest') ? oasisIsHttpsRequest() : false;
         session_set_cookie_params([
-            'lifetime' => 86400 * 7,
+            'lifetime' => $sessionLifetime,
             'path' => '/',
             'secure' => $isSecure,
             'httponly' => true,
@@ -25,6 +41,79 @@ function oasisStartSecureSession(): void
     if (empty($_SESSION['csrf_token'])) {
         $_SESSION['csrf_token'] = bin2hex(random_bytes(24));
     }
+}
+
+function oasisSetRememberCookie(string $value, int $expiresTs): void
+{
+    if ($value === '' || $expiresTs <= time()) {
+        unset($_COOKIE[OASIS_REMEMBER_COOKIE]);
+    } else {
+        $_COOKIE[OASIS_REMEMBER_COOKIE] = $value;
+    }
+    if (!headers_sent()) {
+        $isSecure = function_exists('oasisIsHttpsRequest') ? oasisIsHttpsRequest() : false;
+        setcookie(OASIS_REMEMBER_COOKIE, $value, [
+            'expires' => $expiresTs,
+            'path' => '/',
+            'secure' => $isSecure,
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+}
+
+function oasisIssueRememberToken(PDO $pdo, int $userId): string
+{
+    $nowTs = time();
+    $expiresTs = $nowTs + OASIS_REMEMBER_TTL;
+    $nowIso = gmdate('Y-m-d H:i:s', $nowTs);
+
+    // Prune expired tokens and keep at most 10 active remember tokens per user (supports multiple devices)
+    $pdo->prepare("DELETE FROM portal_remember_tokens WHERE expires_at < ?")->execute([$nowTs]);
+    $pdo->prepare("
+        DELETE FROM portal_remember_tokens
+        WHERE user_id = ? AND id NOT IN (
+            SELECT id FROM portal_remember_tokens WHERE user_id = ? ORDER BY id DESC LIMIT 9
+        )
+    ")->execute([$userId, $userId]);
+
+    $selector = bin2hex(random_bytes(8));
+    $validator = bin2hex(random_bytes(32));
+    $validatorHash = hash('sha256', $validator);
+
+    $pdo->prepare("
+        INSERT INTO portal_remember_tokens (user_id, selector, validator_hash, expires_at, last_used_at, created_at)
+        VALUES (?, ?, ?, ?, NULL, ?)
+    ")->execute([$userId, $selector, $validatorHash, $expiresTs, $nowIso]);
+
+    $cookieValue = $selector . ':' . $validator;
+    oasisSetRememberCookie($cookieValue, $expiresTs);
+    return $cookieValue;
+}
+
+function oasisRevokeRememberCookie(PDO $pdo): void
+{
+    $raw = (string) ($_COOKIE[OASIS_REMEMBER_COOKIE] ?? '');
+    if ($raw !== '' && str_contains($raw, ':')) {
+        [$selector] = explode(':', $raw, 2);
+        if ($selector !== '' && ctype_xdigit($selector)) {
+            $pdo->prepare("DELETE FROM portal_remember_tokens WHERE selector = ?")->execute([$selector]);
+        }
+    }
+    oasisSetRememberCookie('', time() - 42000);
+}
+
+function oasisRevokeAllUserRememberTokens(PDO $pdo, int $userId): void
+{
+    $pdo->prepare("DELETE FROM portal_remember_tokens WHERE user_id = ?")->execute([$userId]);
+}
+
+function oasisRevokeTenantRememberTokens(PDO $pdo, int $tenantId): void
+{
+    $pdo->prepare("
+        DELETE FROM portal_remember_tokens
+        WHERE user_id IN (SELECT id FROM portal_users WHERE tenant_id = ?)
+    ")->execute([$tenantId]);
 }
 
 function oasisCsrfToken(): string
@@ -42,9 +131,46 @@ function oasisVerifyCsrf(): bool
 function oasisCurrentUser(PDO $pdo): ?array
 {
     $userId = $_SESSION['portal_user_id'] ?? null;
+    $restoredFromRemember = false;
+    $rememberRowId = null;
+    $rememberSelector = null;
+
+    if (!$userId && !empty($_COOKIE[OASIS_REMEMBER_COOKIE])) {
+        $raw = (string) $_COOKIE[OASIS_REMEMBER_COOKIE];
+        if (str_contains($raw, ':')) {
+            [$selector, $validator] = explode(':', $raw, 2);
+            if ($selector !== '' && $validator !== '' && ctype_xdigit($selector) && ctype_xdigit($validator)) {
+                $tStmt = $pdo->prepare("
+                    SELECT id, user_id, validator_hash, expires_at
+                    FROM portal_remember_tokens
+                    WHERE selector = ?
+                    LIMIT 1
+                ");
+                $tStmt->execute([$selector]);
+                $tokenRow = $tStmt->fetch();
+                if ($tokenRow && (int) $tokenRow['expires_at'] >= time() && hash_equals((string) $tokenRow['validator_hash'], hash('sha256', $validator))) {
+                    $userId = (int) $tokenRow['user_id'];
+                    $restoredFromRemember = true;
+                    $rememberRowId = (int) $tokenRow['id'];
+                    $rememberSelector = $selector;
+                } else {
+                    if ($tokenRow) {
+                        $pdo->prepare("DELETE FROM portal_remember_tokens WHERE id = ?")->execute([(int) $tokenRow['id']]);
+                    }
+                    oasisSetRememberCookie('', time() - 42000);
+                }
+            } else {
+                oasisSetRememberCookie('', time() - 42000);
+            }
+        } else {
+            oasisSetRememberCookie('', time() - 42000);
+        }
+    }
+
     if (!$userId) {
         return null;
     }
+
     $stmt = $pdo->prepare("
         SELECT u.*, t.name AS tenant_name, COALESCE(t.is_active, 1) AS tenant_is_active
         FROM portal_users u
@@ -56,13 +182,42 @@ function oasisCurrentUser(PDO $pdo): ?array
     $user = $stmt->fetch();
     if (!$user) {
         unset($_SESSION['portal_user_id'], $_SESSION['portal_tenant_id']);
+        if ($restoredFromRemember) {
+            oasisRevokeRememberCookie($pdo);
+        }
         return null;
     }
     if ((int) ($user['tenant_is_active'] ?? 1) !== 1 && (int) ($user['is_super_admin'] ?? 0) !== 1) {
         unset($_SESSION['portal_user_id'], $_SESSION['portal_tenant_id']);
+        if ($restoredFromRemember) {
+            oasisRevokeRememberCookie($pdo);
+        }
         $_SESSION['auth_error'] = 'This organization account has been deactivated by the platform administrator. Please contact support.';
         return null;
     }
+
+    if ($restoredFromRemember && $rememberRowId !== null && $rememberSelector !== null) {
+        if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+            session_regenerate_id(true);
+        }
+        $_SESSION['portal_user_id'] = (int) $user['id'];
+        $_SESSION['portal_tenant_id'] = (int) $user['tenant_id'];
+        if (empty($_SESSION['csrf_token'])) {
+            $_SESSION['csrf_token'] = bin2hex(random_bytes(24));
+        }
+
+        // Rotate validator & slide expiration forward another 365 days
+        $newValidator = bin2hex(random_bytes(32));
+        $newExpires = time() + OASIS_REMEMBER_TTL;
+        $nowIso = gmdate('Y-m-d H:i:s');
+        $pdo->prepare("
+            UPDATE portal_remember_tokens
+            SET validator_hash = ?, expires_at = ?, last_used_at = ?
+            WHERE id = ?
+        ")->execute([hash('sha256', $newValidator), $newExpires, $nowIso, $rememberRowId]);
+        oasisSetRememberCookie($rememberSelector . ':' . $newValidator, $newExpires);
+    }
+
     return $user;
 }
 
@@ -78,6 +233,7 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
             header('Location: /?tab=summary');
             exit;
         }
+        oasisRevokeRememberCookie($pdo);
         $_SESSION = [];
         if (ini_get('session.use_cookies')) {
             $p = session_get_cookie_params();
@@ -150,6 +306,12 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         $_SESSION['portal_user_id'] = (int) $user['id'];
         $_SESSION['portal_tenant_id'] = (int) $user['tenant_id'];
         $_SESSION['csrf_token'] = bin2hex(random_bytes(24));
+
+        if (!empty($_POST['remember_me'])) {
+            oasisIssueRememberToken($pdo, (int) $user['id']);
+        } else {
+            oasisRevokeRememberCookie($pdo);
+        }
 
         $pdo->prepare("UPDATE portal_users SET last_login_at = ?, updated_at = ? WHERE id = ?")
             ->execute([$now, $now, $user['id']]);
@@ -251,6 +413,7 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         $_SESSION['portal_user_id'] = $newUserId;
         $_SESSION['portal_tenant_id'] = $newTenantId;
         $_SESSION['csrf_token'] = bin2hex(random_bytes(24));
+        oasisIssueRememberToken($pdo, $newUserId);
         $_SESSION['flash_status'] = "Welcome to Oasis Calls, {$name}! Your 6-digit Android Pairing Code is {$code}.";
 
         header('Location: /?tab=summary');
@@ -428,6 +591,13 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
                     <div>
                         <label class="block text-xs font-bold mb-1">Password</label>
                         <input type="password" name="password" required placeholder="••••••••" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
+                    </div>
+
+                    <div class="flex items-center justify-between pt-0.5">
+                        <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                            <input type="checkbox" name="remember_me" value="1" checked class="w-4 h-4 rounded border-slate-300 dark:border-slate-600 accent-[#0288D1] focus:ring-[#29B6F6]">
+                            <span>Remember me <span class="text-slate-400 dark:text-slate-500">(stay signed in until I sign out)</span></span>
+                        </label>
                     </div>
 
                     <button type="submit" class="w-full rounded-full bg-[#061826] dark:bg-[#29B6F6] hover:opacity-95 py-3 text-sm font-extrabold text-white dark:text-[#061826] shadow-lg transition">
