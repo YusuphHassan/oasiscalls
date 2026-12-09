@@ -47,6 +47,10 @@ if (in_array($uri, ['/login', '/register', '/logout'], true)) {
 }
 
 // Public Landing Page (/landing or /home always shows landing; / shows landing to visitors)
+if ($uri === '/brochure' && function_exists('renderOasisSalesBrochurePage')) {
+    renderOasisSalesBrochurePage($engine);
+    exit;
+}
 $currentUser = oasisCurrentUser($pdo);
 if (in_array($uri, ['/landing', '/home'], true)) {
     renderOasisLandingPage($engine, $currentUser);
@@ -1006,6 +1010,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=4">
     <meta name="theme-color" content="#FFFFFF">
     <meta name="csrf-token" content="<?= htmlspecialchars($csrfToken) ?>">
+    <link rel="stylesheet" href="https://vdk-viber-runtime-prod.bot.botpress.host/edge/webchat.css" />
     <script>
         (function() {
             const saved = localStorage.getItem('oasis_theme');
@@ -3213,6 +3218,15 @@ foreach ($rtStmt->fetchAll() as $rr) {
                 navigator.serviceWorker.register('/sw.js').catch(() => {});
             }
         })();
+    </script>
+    <script src="https://vdk-viber-runtime-prod.bot.botpress.host/edge/webchat.js"></script>
+    <script>
+        fetch("https://vdk-viber-runtime-prod.bot.botpress.host/edge/bots/f7d25603-28da-4bdb-802e-325ee2310a42/config")
+            .then((res) => res.json())
+            .then(({ webchat }) =>
+                VdkEdgeWebchat.mount({ ...webchat, mode: "bubble", baseUrl: "https://vdk-viber-runtime-prod.bot.botpress.host", botId: "f7d25603-28da-4bdb-802e-325ee2310a42" })
+            )
+            .catch(() => {});
     </script>
 </body>
 </html>

@@ -17,6 +17,9 @@ function renderOasisLandingPage(PortalEngine $engine, ?array $currentUser = null
         ? (oasisIsSuperAdmin($currentUser) ? '/?tab=sa_overview' : '/?tab=summary')
         : '/login';
     $playStoreUrl = 'https://play.google.com/store/apps/details?id=tz.co.oasistech.callsanalyzer';
+    $whatsappNumber = '255659699101';
+    $whatsappDemoUrl = 'https://wa.me/' . $whatsappNumber . '?text=' . rawurlencode('Habari! Ningependa kuona demo ya dakika 2 na Free 7-Day Missed-Call Audit ya Oasis Calls.');
+    $whatsappAuditUrl = 'https://wa.me/' . $whatsappNumber . '?text=' . rawurlencode('Habari! Naomba kuanza Free 7-Day Missed-Call Audit kwa ajili ya biashara yangu.');
     ?>
 <!DOCTYPE html>
 <html lang="en" class="scroll-smooth">
@@ -38,6 +41,7 @@ function renderOasisLandingPage(PortalEngine $engine, ?array $currentUser = null
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://vdk-viber-runtime-prod.bot.botpress.host/edge/webchat.css" />
     <style>
         body {
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -124,12 +128,18 @@ function renderOasisLandingPage(PortalEngine $engine, ?array $currentUser = null
                         Every missed call on a staff phone is lost revenue you never see. <strong class="text-white font-semibold">Oasis Calls</strong> turns your team's existing Android SIM phones into a real-time cloud call dashboard — with zero PBX boxes or hardware.
                     </p>
 
-                    <!-- Primary Action Row: Start Free + Authentic Google Play Store Download Button -->
+                    <!-- Primary Action Row: Start Free + Free 7-Day Audit on WhatsApp + Google Play -->
                     <div class="flex flex-wrap items-center gap-3.5 pt-2">
                         <a href="<?= $isLoggedIn ? htmlspecialchars($dashboardHref) : '/register' ?>"
                            class="inline-flex items-center gap-2 px-7 py-3.5 rounded-full bg-[#29B6F6] hover:bg-[#38BDF8] text-[#061826] text-sm font-extrabold shadow-lg shadow-sky-500/25 transition">
                             <span><?= $isLoggedIn ? 'Go to Dashboard' : 'Start Free Workspace' ?></span>
                             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5l7 7-7 7"/></svg>
+                        </a>
+
+                        <a href="<?= htmlspecialchars($whatsappAuditUrl) ?>" target="_blank" rel="noopener"
+                           class="inline-flex items-center gap-2 px-5 py-3.5 rounded-full bg-[#25D366] hover:bg-[#20BD5A] text-[#061826] text-sm font-extrabold shadow-lg shadow-emerald-500/20 transition">
+                            <svg class="w-4 h-4 shrink-0" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M16.004 3.2C8.94 3.2 3.2 8.938 3.2 16c0 2.256.59 4.46 1.712 6.4L3.2 28.8l6.584-1.724A12.74 12.74 0 0016.004 28.8C23.066 28.8 28.8 23.062 28.8 16S23.066 3.2 16.004 3.2zm0 23.434a10.6 10.6 0 01-5.408-1.482l-.388-.23-3.908 1.024 1.044-3.81-.252-.4A10.58 10.58 0 015.37 16c0-5.864 4.77-10.634 10.634-10.634S26.638 10.136 26.638 16 21.868 26.634 16.004 26.634zm5.83-7.962c-.32-.16-1.89-.932-2.182-1.038-.294-.106-.508-.16-.722.16-.214.32-.826 1.038-1.014 1.252-.186.214-.374.24-.694.08-.32-.16-1.35-.498-2.572-1.586-.95-.848-1.592-1.894-1.778-2.214-.188-.32-.02-.494.14-.652.144-.144.32-.374.48-.56.16-.186.214-.32.32-.534.106-.214.054-.4-.026-.56-.08-.16-.722-1.738-.988-2.378-.26-.624-.524-.54-.722-.55h-.614c-.214 0-.56.08-.854.4-.294.32-1.12 1.094-1.12 2.668s1.148 3.094 1.308 3.308c.16.214 2.256 3.446 5.466 4.832.764.33 1.36.526 1.824.674.766.244 1.464.21 2.016.126.614-.092 1.89-.772 2.156-1.518.268-.748.268-1.388.188-1.52-.08-.134-.294-.214-.614-.374z"/></svg>
+                            <span>Free 7-Day Audit</span>
                         </a>
 
                         <!-- Google Play Store Download Button -->
@@ -510,6 +520,10 @@ function renderOasisLandingPage(PortalEngine $engine, ?array $currentUser = null
                    class="px-8 py-3.5 rounded-full bg-[#29B6F6] hover:bg-[#38BDF8] text-[#061826] text-sm font-extrabold shadow-lg shadow-sky-500/20 transition">
                     <?= $isLoggedIn ? 'Open Your Dashboard' : 'Create Free Account' ?>
                 </a>
+                <a href="<?= htmlspecialchars($whatsappDemoUrl) ?>" target="_blank" rel="noopener"
+                   class="inline-flex items-center gap-2 px-6 py-3.5 rounded-full bg-[#25D366] hover:bg-[#20BD5A] text-[#061826] text-sm font-extrabold shadow-lg shadow-emerald-500/20 transition">
+                    <span>WhatsApp 2-Min Demo</span>
+                </a>
                 <a href="<?= htmlspecialchars($playStoreUrl) ?>" target="_blank" rel="noopener"
                    class="inline-flex items-center gap-3 px-6 py-2.5 rounded-full bg-black/75 hover:bg-black border border-white/25 hover:border-[#38BDF8]/60 text-white transition">
                     <svg class="w-5 h-5 shrink-0" viewBox="0 0 512 512" aria-hidden="true">
@@ -563,6 +577,8 @@ function renderOasisLandingPage(PortalEngine $engine, ?array $currentUser = null
                     <ul class="space-y-2 text-xs text-slate-400">
                         <li><a href="/privacy-policy" class="hover:text-white transition">Privacy Policy</a></li>
                         <li><a href="/delete-account" class="hover:text-white transition">Delete Account &amp; Data</a></li>
+                        <li><a href="/brochure" class="hover:text-[#38BDF8] transition">1-Page Sales Brochure (PDF)</a></li>
+                        <li><a href="<?= htmlspecialchars($whatsappDemoUrl) ?>" target="_blank" rel="noopener" class="text-[#25D366] hover:underline font-semibold">WhatsApp: +255 659 699 101</a></li>
                         <li class="pt-1 text-slate-300">Oasis Technologies • Dar es Salaam, Tanzania</li>
                     </ul>
                 </div>
@@ -582,11 +598,201 @@ function renderOasisLandingPage(PortalEngine $engine, ?array $currentUser = null
         </footer>
     </div>
 
+    <!-- Floating WhatsApp Demo Button (Bottom-Left so it never overlaps Botpress bubble on Bottom-Right) -->
+    <a href="<?= htmlspecialchars($whatsappDemoUrl) ?>" target="_blank" rel="noopener"
+       aria-label="Chat on WhatsApp for a 2-minute demo"
+       class="fixed bottom-5 left-5 z-40 inline-flex items-center gap-2.5 pl-3.5 pr-4 py-3 rounded-full bg-[#25D366] hover:bg-[#1EBE5D] text-[#061826] shadow-2xl shadow-emerald-600/35 border border-white/25 transition-transform hover:scale-105 group">
+        <span class="relative flex h-6 w-6 items-center justify-center shrink-0">
+            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-white/50 opacity-75"></span>
+            <svg class="relative w-6 h-6" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+                <path d="M16.004 3.2C8.94 3.2 3.2 8.938 3.2 16c0 2.256.59 4.46 1.712 6.4L3.2 28.8l6.584-1.724A12.74 12.74 0 0016.004 28.8C23.066 28.8 28.8 23.062 28.8 16S23.066 3.2 16.004 3.2zm0 23.434a10.6 10.6 0 01-5.408-1.482l-.388-.23-3.908 1.024 1.044-3.81-.252-.4A10.58 10.58 0 015.37 16c0-5.864 4.77-10.634 10.634-10.634S26.638 10.136 26.638 16 21.868 26.634 16.004 26.634zm5.83-7.962c-.32-.16-1.89-.932-2.182-1.038-.294-.106-.508-.16-.722.16-.214.32-.826 1.038-1.014 1.252-.186.214-.374.24-.694.08-.32-.16-1.35-.498-2.572-1.586-.95-.848-1.592-1.894-1.778-2.214-.188-.32-.02-.494.14-.652.144-.144.32-.374.48-.56.16-.186.214-.32.32-.534.106-.214.054-.4-.026-.56-.08-.16-.722-1.738-.988-2.378-.26-.624-.524-.54-.722-.55h-.614c-.214 0-.56.08-.854.4-.294.32-1.12 1.094-1.12 2.668s1.148 3.094 1.308 3.308c.16.214 2.256 3.446 5.466 4.832.764.33 1.36.526 1.824.674.766.244 1.464.21 2.016.126.614-.092 1.89-.772 2.156-1.518.268-.748.268-1.388.188-1.52-.08-.134-.294-.214-.614-.374z"/>
+            </svg>
+        </span>
+        <span class="text-left leading-tight">
+            <span class="block text-[11px] font-extrabold tracking-tight">WhatsApp Demo</span>
+            <span class="hidden sm:block text-[10px] font-semibold opacity-80">+255 659 699 101</span>
+        </span>
+    </a>
+
+    <!-- Botpress AI Webchat Bubble -->
+    <script src="https://vdk-viber-runtime-prod.bot.botpress.host/edge/webchat.js"></script>
+    <script>
+        fetch("https://vdk-viber-runtime-prod.bot.botpress.host/edge/bots/f7d25603-28da-4bdb-802e-325ee2310a42/config")
+            .then((res) => res.json())
+            .then(({ webchat }) =>
+                VdkEdgeWebchat.mount({ ...webchat, mode: "bubble", baseUrl: "https://vdk-viber-runtime-prod.bot.botpress.host", botId: "f7d25603-28da-4bdb-802e-325ee2310a42" })
+            )
+            .catch(() => {});
+    </script>
+
     <script>
         if ('serviceWorker' in navigator) {
             navigator.serviceWorker.register('/sw.js').catch(() => {});
         }
     </script>
+</body>
+</html>
+    <?php
+    exit;
+}
+
+/**
+ * Render a clean, 1-page A4 print-ready Sales Brochure (/brochure) that can be saved as PDF
+ * and forwarded directly to business owners on WhatsApp.
+ */
+function renderOasisSalesBrochurePage(PortalEngine $engine): void
+{
+    $plans = $engine->getActiveSubscriptionPlans();
+    $whatsappUrl = 'https://wa.me/255659699101?text=' . rawurlencode('Habari! Nimeona brochure ya Oasis Calls — naomba Free 7-Day Missed-Call Audit kwa biashara yangu.');
+    $playStoreUrl = 'https://play.google.com/store/apps/details?id=tz.co.oasistech.callsanalyzer';
+    ?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Oasis Calls — 1-Page Business Sales Brochure</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=4">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif; }
+        @page { size: A4 portrait; margin: 10mm; }
+        @media print {
+            body { background: #fff !important; padding: 0 !important; }
+            .no-print { display: none !important; }
+            .brochure-sheet { box-shadow: none !important; border: none !important; margin: 0 !important; max-width: 100% !important; border-radius: 0 !important; }
+            * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+        }
+    </style>
+</head>
+<body class="bg-slate-100 text-[#0B1F2E] py-6 px-4">
+    <!-- Top Print / Share Bar -->
+    <div class="no-print max-w-[820px] mx-auto mb-4 flex flex-wrap items-center justify-between gap-3">
+        <a href="/" class="text-xs font-bold text-slate-600 hover:text-[#061826]">&larr; Back to Oasis Calls</a>
+        <div class="flex items-center gap-2">
+            <button type="button" onclick="window.print()" class="px-4 py-2 rounded-full bg-[#061826] hover:bg-slate-800 text-white text-xs font-extrabold shadow transition">
+                Save as 1-Page PDF / Print
+            </button>
+            <a href="<?= htmlspecialchars($whatsappUrl) ?>" target="_blank" rel="noopener" class="px-4 py-2 rounded-full bg-[#25D366] hover:bg-[#1EBE5D] text-[#061826] text-xs font-extrabold shadow transition">
+                WhatsApp +255 659 699 101
+            </a>
+        </div>
+    </div>
+
+    <!-- A4 1-Page Brochure Sheet -->
+    <main class="brochure-sheet max-w-[820px] mx-auto bg-white rounded-2xl shadow-xl border border-slate-200 overflow-hidden">
+        <!-- Navy Header -->
+        <div class="bg-[#061826] text-white px-7 py-6 flex flex-wrap items-center justify-between gap-4">
+            <div class="space-y-1.5 max-w-lg">
+                <div class="inline-flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-[#38BDF8]">
+                    <span class="w-2 h-2 rounded-full bg-[#25D366]"></span>
+                    Oasis Technologies • Tanzania Business Call Intelligence
+                </div>
+                <h1 class="text-2xl sm:text-3xl font-extrabold leading-tight tracking-tight">
+                    Stop Losing Customers to <span class="text-[#38BDF8]">Missed &amp; Untracked</span> Office Calls.
+                </h1>
+                <p class="text-xs text-slate-300 leading-relaxed">
+                    Turn your team's existing Android SIM phones into a live cloud call analytics, call recording &amp; missed-call recovery system in 60 seconds — with <strong>zero PBX hardware</strong>.
+                </p>
+            </div>
+            <div class="rounded-xl bg-white/10 border border-white/15 px-4 py-3 text-right shrink-0">
+                <p class="text-[10px] uppercase tracking-wider text-[#38BDF8] font-bold">Special Offer</p>
+                <p class="text-sm font-extrabold text-white">FREE 7-Day</p>
+                <p class="text-xs font-semibold text-[#25D366]">Missed-Call Audit</p>
+            </div>
+        </div>
+
+        <div class="p-7 space-y-5">
+            <!-- The Problem vs Solution Strip -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div class="rounded-xl bg-rose-50 border border-rose-200/80 p-4">
+                    <p class="text-[11px] font-extrabold uppercase tracking-wider text-rose-600 mb-2">Why Businesses Lose Money Every Day</p>
+                    <ul class="space-y-1.5 text-xs text-slate-700">
+                        <li>• Customers call your office SIM — nobody picks up, and nobody calls them back.</li>
+                        <li>• Staff delete call logs or leave with the phone, wiping your client numbers.</li>
+                        <li>• Managers cannot verify daily sales call targets or listen to call quality.</li>
+                        <li>• After-hours client calls ring unattended with no automatic call redirect.</li>
+                    </ul>
+                </div>
+
+                <div class="rounded-xl bg-sky-50 border border-sky-200/80 p-4">
+                    <p class="text-[11px] font-extrabold uppercase tracking-wider text-[#0288D1] mb-2">What Oasis Calls Gives You Instantly</p>
+                    <ul class="space-y-1.5 text-xs text-slate-700">
+                        <li>• <strong>Missed-Call Recovery:</strong> Live "Never Attended" alerts until every client is called back.</li>
+                        <li>• <strong>2:00 AM Permanent Backup &amp; Recordings:</strong> Staff cannot erase cloud history or audio.</li>
+                        <li>• <strong>Daily, Weekly &amp; Monthly Targets:</strong> Target vs Actual % reports &amp; Top Clients ranking.</li>
+                        <li>• <strong>Auto Call Redirect:</strong> Automatically forward office calls after hours or on weekends.</li>
+                    </ul>
+                </div>
+            </div>
+
+            <!-- Built For + 3-Step Setup -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+                    <p class="font-extrabold text-[#061826]">1. Install Android App</p>
+                    <p class="text-slate-600 mt-1">Works on any existing office Android phone (Vodacom, Airtel, Yas, Halotel, Safaricom — Dual SIM).</p>
+                </div>
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+                    <p class="font-extrabold text-[#061826]">2. Scan QR Code (60s)</p>
+                    <p class="text-slate-600 mt-1">Pair one or multiple staff phones to your secure company portal with a 6-digit code or QR scan.</p>
+                </div>
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+                    <p class="font-extrabold text-[#061826]">3. Monitor From Anywhere</p>
+                    <p class="text-slate-600 mt-1">View live dashboards, listen to call recordings, click any number for full history, and export PDF/CSV.</p>
+                </div>
+            </div>
+
+            <!-- Live Dynamic TZS Pricing -->
+            <div>
+                <div class="flex items-center justify-between mb-2.5">
+                    <h2 class="text-sm font-extrabold text-[#061826] uppercase tracking-wider">Simple Monthly Pricing (TZS)</h2>
+                    <span class="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">Pay 10 months, get 2 months FREE on annual billing</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <?php foreach ($plans as $code => $p):
+                        $isFeatured = ($code === 'growth');
+                    ?>
+                        <div class="rounded-xl p-4 border <?= $isFeatured ? 'bg-[#061826] text-white border-[#29B6F6]' : 'bg-white text-[#061826] border-slate-200' ?>">
+                            <div class="flex items-center justify-between">
+                                <p class="text-xs font-extrabold uppercase tracking-wider <?= $isFeatured ? 'text-[#38BDF8]' : 'text-slate-500' ?>"><?= htmlspecialchars((string) $p['name']) ?></p>
+                                <?php if ($isFeatured): ?><span class="text-[9px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-[#29B6F6] text-[#061826]">Most Popular</span><?php endif; ?>
+                            </div>
+                            <p class="text-xl font-extrabold mt-1">
+                                TZS <?= number_format((float) $p['monthly_tzs']) ?>
+                                <span class="text-[11px] font-medium <?= $isFeatured ? 'text-slate-300' : 'text-slate-500' ?>">/mo</span>
+                            </p>
+                            <ul class="mt-2.5 space-y-1 text-[11px] <?= $isFeatured ? 'text-slate-200' : 'text-slate-600' ?>">
+                                <li>✓ Up to <strong><?= (int) $p['max_agents'] ?></strong> connected Android phones</li>
+                                <li>✓ <?= (int) $p['retention_days'] ?>+ days cloud call history &amp; reports</li>
+                                <li>✓ Missed-call recovery, targets &amp; recordings</li>
+                            </ul>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+            </div>
+
+            <!-- Ideal Industries -->
+            <div class="rounded-xl bg-slate-50 border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span class="font-extrabold text-[#061826]">Ideal for:</span>
+                <span class="text-slate-600">Real Estate • Clinics &amp; Pharmacies • Car Dealers &amp; Hardware • Logistics &amp; Clearing • Tour Operators • Sales Teams</span>
+            </div>
+
+            <!-- Bottom Contact & Call to Action -->
+            <div class="rounded-xl bg-gradient-to-r from-[#061826] to-[#0B2A42] text-white px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                    <p class="text-xs font-extrabold text-[#38BDF8] uppercase tracking-wider">Book Your Free 2-Minute Demo &amp; 7-Day Audit</p>
+                    <p class="text-sm font-bold mt-0.5">WhatsApp / Call: +255 659 699 101</p>
+                    <p class="text-[11px] text-slate-300">Web Portal: https://oasiscalls-production.up.railway.app • Google Play: Oasis Calls</p>
+                </div>
+                <div class="text-right text-[11px] text-slate-300">
+                    <p class="font-bold text-white">Oasis Technologies</p>
+                    <p>Dar es Salaam, Tanzania</p>
+                    <p class="text-[#25D366] font-semibold">M-Pesa • Mixx by Yas • Airtel Money</p>
+                </div>
+            </div>
+        </div>
+    </main>
 </body>
 </html>
     <?php

@@ -466,6 +466,7 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://vdk-viber-runtime-prod.bot.botpress.host/edge/webchat.css" />
     <style>body { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif; }</style>
 </head>
 <body class="min-h-screen bg-[#F4F7FB] dark:bg-[#0B0F17] text-[#1A1D21] dark:text-slate-100 flex items-center justify-center p-4">
@@ -617,6 +618,23 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
             <?php endif; ?>
         </div>
     </div>
+
+    <a href="https://wa.me/255659699101?text=Habari!%20Nahitaji%20msaada%20au%20demo%20ya%20Oasis%20Calls." target="_blank" rel="noopener"
+       aria-label="WhatsApp Support"
+       class="fixed bottom-5 left-5 z-40 inline-flex items-center gap-2 px-3.5 py-2.5 rounded-full bg-[#25D366] hover:bg-[#1EBE5D] text-[#061826] shadow-xl border border-white/25 text-xs font-extrabold transition hover:scale-105">
+        <svg class="w-4 h-4 shrink-0" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M16.004 3.2C8.94 3.2 3.2 8.938 3.2 16c0 2.256.59 4.46 1.712 6.4L3.2 28.8l6.584-1.724A12.74 12.74 0 0016.004 28.8C23.066 28.8 28.8 23.062 28.8 16S23.066 3.2 16.004 3.2zm0 23.434a10.6 10.6 0 01-5.408-1.482l-.388-.23-3.908 1.024 1.044-3.81-.252-.4A10.58 10.58 0 015.37 16c0-5.864 4.77-10.634 10.634-10.634S26.638 10.136 26.638 16 21.868 26.634 16.004 26.634zm5.83-7.962c-.32-.16-1.89-.932-2.182-1.038-.294-.106-.508-.16-.722.16-.214.32-.826 1.038-1.014 1.252-.186.214-.374.24-.694.08-.32-.16-1.35-.498-2.572-1.586-.95-.848-1.592-1.894-1.778-2.214-.188-.32-.02-.494.14-.652.144-.144.32-.374.48-.56.16-.186.214-.32.32-.534.106-.214.054-.4-.026-.56-.08-.16-.722-1.738-.988-2.378-.26-.624-.524-.54-.722-.55h-.614c-.214 0-.56.08-.854.4-.294.32-1.12 1.094-1.12 2.668s1.148 3.094 1.308 3.308c.16.214 2.256 3.446 5.466 4.832.764.33 1.36.526 1.824.674.766.244 1.464.21 2.016.126.614-.092 1.89-.772 2.156-1.518.268-.748.268-1.388.188-1.52-.08-.134-.294-.214-.614-.374z"/></svg>
+        <span>WhatsApp</span>
+    </a>
+
+    <script src="https://vdk-viber-runtime-prod.bot.botpress.host/edge/webchat.js"></script>
+    <script>
+        fetch("https://vdk-viber-runtime-prod.bot.botpress.host/edge/bots/f7d25603-28da-4bdb-802e-325ee2310a42/config")
+            .then((res) => res.json())
+            .then(({ webchat }) =>
+                VdkEdgeWebchat.mount({ ...webchat, mode: "bubble", baseUrl: "https://vdk-viber-runtime-prod.bot.botpress.host", botId: "f7d25603-28da-4bdb-802e-325ee2310a42" })
+            )
+            .catch(() => {});
+    </script>
 
     <script>
         function toggleAuthTheme() {
