@@ -252,6 +252,28 @@ class PortalEngine
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_remember_user ON portal_remember_tokens(user_id);
+
+            CREATE TABLE IF NOT EXISTS system_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS system_debug_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                level TEXT NOT NULL DEFAULT 'ERROR',
+                category TEXT NOT NULL DEFAULT 'system',
+                message TEXT NOT NULL,
+                context_json TEXT,
+                request_uri TEXT,
+                request_method TEXT,
+                tenant_id INTEGER,
+                user_id INTEGER,
+                ip_address TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_debug_logs_created ON system_debug_logs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_debug_logs_level ON system_debug_logs(level, created_at DESC);
         ");
 
         // Dynamic Subscription Plans table (editable from Super Admin)

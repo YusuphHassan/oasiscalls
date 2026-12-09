@@ -29,7 +29,7 @@ function oasisIsSuperAdmin(?array $user): bool
 
 function oasisIsSuperAdminTab(string $tab): bool
 {
-    return in_array($tab, ['sa_overview', 'sa_accounts', 'sa_users', 'sa_plans', 'superadmin'], true);
+    return in_array($tab, ['sa_overview', 'sa_accounts', 'sa_users', 'sa_plans', 'sa_debug', 'superadmin'], true);
 }
 
 /**
@@ -50,6 +50,19 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
     $returnTab = trim((string) ($_POST['return_tab'] ?? 'sa_overview'));
     if (!oasisIsSuperAdminTab($returnTab)) {
         $returnTab = 'sa_overview';
+    }
+
+    if ($method === 'GET' && $uri === '/superadmin/debug/export') {
+        header('Content-Type: application/json; charset=utf-8');
+        header('Content-Disposition: attachment; filename="oasis_system_diagnostics_' . gmdate('Ymd_His') . '.json"');
+        $health = function_exists('oasisCollectSystemHealth') ? oasisCollectSystemHealth($engine) : ['error' => 'debug_monitor not loaded'];
+        $recentLogs = $engine->pdo->query("SELECT * FROM system_debug_logs ORDER BY id DESC LIMIT 100")->fetchAll();
+        echo json_encode([
+            'exported_at_utc' => gmdate('c'),
+            'health' => $health,
+            'recent_logs' => $recentLogs,
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        exit;
     }
 
     if ($method !== 'POST') {
@@ -238,6 +251,45 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
             $_SESSION['flash_status'] = 'Updated Super Admin permission.';
         }
         header('Location: /?tab=sa_users');
+        exit;
+    }
+
+    // 7. Debug Mode & System Health Actions
+    if ($uri === '/superadmin/debug/toggle-mode') {
+        if (function_exists('oasisIsDebugModeEnabled') && function_exists('oasisSetDebugMode')) {
+            $next = !oasisIsDebugModeEnabled($pdo);
+            oasisSetDebugMode($pdo, $next, (int) $currentUser['id']);
+            $_SESSION['flash_status'] = $next
+                ? 'Verbose Debug Mode is now ON. Incoming API, sync, and recording events will be logged.'
+                : 'Verbose Debug Mode is now OFF. Critical errors remain automatically logged.';
+        }
+        header('Location: /?tab=sa_debug');
+        exit;
+    }
+
+    if ($uri === '/superadmin/debug/self-test') {
+        if (function_exists('oasisRunHealthSelfTest')) {
+            $_SESSION['superadmin_self_test'] = oasisRunHealthSelfTest($engine, (int) $currentUser['id']);
+            $_SESSION['flash_status'] = 'System Health Self-Test completed.';
+        }
+        header('Location: /?tab=sa_debug');
+        exit;
+    }
+
+    if ($uri === '/superadmin/debug/clear-logs') {
+        $pdo->exec("DELETE FROM system_debug_logs");
+        $_SESSION['flash_status'] = 'Cleared all system debug logs.';
+        header('Location: /?tab=sa_debug');
+        exit;
+    }
+
+    if ($uri === '/superadmin/debug/clear-rate-limits') {
+        $pdo->exec("DELETE FROM security_rate_limits");
+        if (function_exists('oasisDebugLog')) {
+            oasisDebugLog($pdo, 'INFO', 'security', 'Super Admin cleared all active rate-limit buckets.', [], null, (int) $currentUser['id'], true);
+        }
+        $_SESSION['flash_status'] = 'Cleared all active rate-limit blocks.';
+        header('Location: /?tab=sa_debug');
         exit;
     }
 
@@ -804,7 +856,7 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
             </div>
         </div>
 
-    <?php else: ?>
+    <?php elseif ($section === 'sa_plans'): ?>
         <!-- SUPER ADMIN PLANS & PRICING -->
         <div class="space-y-4">
             <div>
@@ -884,6 +936,14 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
                 <?php endforeach; ?>
             </div>
         </div>
+    <?php elseif ($section === 'sa_debug'): ?>
+        <?php
+        if (function_exists('renderOasisSuperAdminDebugSection')) {
+            renderOasisSuperAdminDebugSection($engine, $currentUser, $saCsrf);
+        } else {
+            echo '<div class="rounded-xl bg-rose-50 border border-rose-200 p-5 text-xs text-rose-700">Debug monitor module is missing.</div>';
+        }
+        ?>
     <?php endif; ?>
 
     <script>

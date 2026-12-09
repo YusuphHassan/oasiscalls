@@ -55,6 +55,15 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
             }
         }
         [$status, $body] = $engine->apiPair($payload);
+        if (function_exists('oasisDebugLog')) {
+            oasisDebugLog(
+                $engine->pdo,
+                $status >= 400 ? 'WARN' : 'API',
+                'agent_pair',
+                $status >= 400 ? ('Android pairing failed (HTTP ' . $status . '): ' . ($body['message'] ?? 'Unknown')) : ('Android device paired: ' . ($body['agent']['name'] ?? 'Agent')),
+                ['status' => $status, 'device_model' => $payload['device_model'] ?? null]
+            );
+        }
         http_response_code($status);
         echo json_encode($body, JSON_UNESCAPED_SLASHES);
         exit;
@@ -325,6 +334,9 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
     $authHeader = PortalEngine::extractAuthorizationHeader();
     $agent = $engine->authenticateBearer($authHeader);
     if (!$agent) {
+        if (function_exists('oasisDebugLog')) {
+            oasisDebugLog($engine->pdo, 'AUTH', 'api_auth', 'Unauthenticated Android API request (HTTP 401).', ['uri' => $uri]);
+        }
         http_response_code(401);
         echo json_encode(['message' => 'Unauthenticated. Please re-pair your Android device.'], JSON_UNESCAPED_SLASHES);
         exit;
@@ -334,6 +346,18 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
         [$status, $body] = $engine->apiBatchSync($agent, $payload);
         if ($status === 200 && function_exists('oasisBuildAgentConfigPayload')) {
             $body['agent_config'] = oasisBuildAgentConfigPayload($engine->pdo, $agent);
+        }
+        if (function_exists('oasisDebugLog')) {
+            oasisDebugLog(
+                $engine->pdo,
+                $status >= 400 ? 'ERROR' : 'SYNC',
+                'batch_sync',
+                $status >= 400
+                    ? ('Batch sync failed for ' . ($agent['name'] ?? 'Agent') . ' (HTTP ' . $status . ')')
+                    : ('Synced ' . (int) ($body['synced'] ?? 0) . ' call(s) from ' . ($agent['name'] ?? 'Agent')),
+                ['status' => $status, 'agent_id' => (int) $agent['id'], 'synced' => $body['synced'] ?? null, 'backup_type' => $payload['backup_type'] ?? null],
+                (int) $agent['tenant_id']
+            );
         }
         http_response_code($status);
         echo json_encode($body, JSON_UNESCAPED_SLASHES);
@@ -354,6 +378,18 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
             $binary = is_string($decoded) ? $decoded : '';
         }
         [$status, $body] = $engine->apiUploadRecording($agent, $syncHash, $fileName, $binary);
+        if (function_exists('oasisDebugLog')) {
+            oasisDebugLog(
+                $engine->pdo,
+                $status >= 400 ? 'ERROR' : 'RECORDING',
+                'recording_upload',
+                $status >= 400
+                    ? ('Recording upload failed (HTTP ' . $status . '): ' . ($body['message'] ?? 'Unknown'))
+                    : ('Uploaded recording for call #' . ($body['call_id'] ?? '?') . ' (' . strlen($binary) . ' bytes)'),
+                ['status' => $status, 'agent_id' => (int) $agent['id'], 'filename' => $fileName, 'bytes' => strlen($binary), 'sync_hash' => $syncHash],
+                (int) $agent['tenant_id']
+            );
+        }
         http_response_code($status);
         echo json_encode($body, JSON_UNESCAPED_SLASHES);
         exit;

@@ -262,6 +262,9 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
             $rl = oasisCheckRateLimit($pdo, $loginBucket, 10, 900, false);
             if (!$rl['allowed']) {
                 $mins = max(1, (int) ceil($rl['retry_after'] / 60));
+                if (function_exists('oasisDebugLog')) {
+                    oasisDebugLog($pdo, 'WARN', 'auth_ratelimit', "Login rate limit triggered for {$email}.", ['retry_after_sec' => $rl['retry_after']]);
+                }
                 $_SESSION['auth_error'] = "Too many failed login attempts. Please wait {$mins} minute(s) before trying again.";
                 $_SESSION['auth_old_email'] = $email;
                 header('Location: /login');
@@ -282,6 +285,9 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         if (!$user || !password_verify($password, (string) $user['password_hash'])) {
             if (function_exists('oasisCheckRateLimit')) {
                 oasisCheckRateLimit($pdo, $loginBucket, 10, 900, true);
+            }
+            if (function_exists('oasisDebugLog')) {
+                oasisDebugLog($pdo, 'AUTH', 'auth_login', "Failed login attempt for {$email}.", ['email' => $email, 'user_found' => (bool) $user]);
             }
             $_SESSION['auth_error'] = 'Invalid email address or password.';
             $_SESSION['auth_old_email'] = $email;
