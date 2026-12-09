@@ -280,6 +280,42 @@ class PortalEngine
             );
             CREATE INDEX IF NOT EXISTS idx_debug_logs_created ON system_debug_logs(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_debug_logs_level ON system_debug_logs(level, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS sms_automation_settings (
+                tenant_id INTEGER PRIMARY KEY,
+                is_enabled INTEGER NOT NULL DEFAULT 0,
+                api_url TEXT NOT NULL DEFAULT 'https://bulksms.fasthub.co.tz/api/sms/send',
+                client_id TEXT,
+                client_secret TEXT,
+                sender_id TEXT,
+                trigger_unanswered_outbound INTEGER NOT NULL DEFAULT 1,
+                trigger_missed_inbound INTEGER NOT NULL DEFAULT 0,
+                auto_queue_leads INTEGER NOT NULL DEFAULT 1,
+                cooldown_hours INTEGER NOT NULL DEFAULT 4,
+                sms_cooldown_hours INTEGER NOT NULL DEFAULT 24,
+                outbound_template TEXT NOT NULL DEFAULT 'Hi {client_name}, we tried reaching you from {company_name}. Please call us back or WhatsApp {company_phone} when free.',
+                inbound_template TEXT NOT NULL DEFAULT 'Hi {client_name}, sorry we missed your call at {company_name}. Our team will call you back shortly, or WhatsApp {company_phone}.',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sms_followup_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                agent_id INTEGER,
+                call_log_id INTEGER,
+                client_phone TEXT NOT NULL,
+                msisdn TEXT NOT NULL,
+                trigger_type TEXT NOT NULL DEFAULT 'UNANSWERED_OUTBOUND',
+                message_text TEXT NOT NULL,
+                sender_id TEXT,
+                reference TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'SENT',
+                http_status INTEGER,
+                response_snippet TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_msisdn ON sms_followup_logs(tenant_id, msisdn, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_created ON sms_followup_logs(tenant_id, created_at DESC);
         ");
 
         // Dynamic Subscription Plans table (editable from Super Admin)
@@ -992,6 +1028,7 @@ class PortalEngine
         $now = gmdate('Y-m-d H:i:s');
         $syncedHashes = [];
         $syncedItemsForWebhook = [];
+        $newlyInsertedCalls = [];
 
         foreach ($calls as $item) {
             $syncHash = trim((string) ($item['sync_hash'] ?? ''));
@@ -1105,6 +1142,16 @@ class PortalEngine
                     $now,
                 ]);
                 $callLogId = (int) $this->pdo->lastInsertId();
+                $newlyInsertedCalls[] = [
+                    'call_log_id' => $callLogId,
+                    'sync_hash' => $syncHash,
+                    'client_phone' => $clientPhone,
+                    'normalized_phone' => $normalizedPhone,
+                    'contact_name' => $item['contact_name'] ?? null,
+                    'call_type' => $callType,
+                    'duration_seconds' => $durationSeconds,
+                    'call_timestamp' => $callTimestamp,
+                ];
             }
 
             if (!empty($item['note']) || !empty($item['disposition_tag']) || !empty($item['follow_up_timestamp'])) {
@@ -1166,6 +1213,11 @@ class PortalEngine
                 ->execute([$now, $now, $agentId]);
         }
 
+        $autoFollowupSummary = ['queued_leads' => 0, 'sms_sent' => 0, 'sms_failed' => 0, 'sms_skipped_cooldown' => 0];
+        if ($backupType !== 'NIGHTLY_2AM' && !empty($newlyInsertedCalls) && function_exists('oasisProcessCallAutoFollowUps')) {
+            $autoFollowupSummary = oasisProcessCallAutoFollowUps($this->pdo, $agent, $newlyInsertedCalls);
+        }
+
         if (!empty($syncedItemsForWebhook)) {
             $this->dispatchWebhooks($tenantId, 'call.synced', [
                 'agent_id' => $agentId,
@@ -1178,6 +1230,7 @@ class PortalEngine
             'status' => 'ok',
             'synced_count' => count($syncedHashes),
             'synced_hashes' => $syncedHashes,
+            'auto_followups' => $autoFollowupSummary,
         ]];
     }
 

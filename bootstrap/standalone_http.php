@@ -15,6 +15,7 @@ require_once __DIR__ . '/legal_pages.php';
 require_once __DIR__ . '/landing_page.php';
 require_once __DIR__ . '/targets_redirect.php';
 require_once __DIR__ . '/analytics_reports.php';
+require_once __DIR__ . '/bulk_sms_tz.php';
 
 use CallsCloudStandalone\PortalEngine;
 
@@ -82,6 +83,9 @@ handleOasisTargetsAndRedirectActions($engine, $tenantId, $method, $uri);
 $tenantStmt = $pdo->prepare("SELECT * FROM tenants WHERE id = ? LIMIT 1");
 $tenantStmt->execute([$tenantId]);
 $tenant = $tenantStmt->fetch();
+if (function_exists('handleOasisBulkSmsActions') && is_array($tenant)) {
+    handleOasisBulkSmsActions($engine, $tenant, $tenantId, $method, $uri);
+}
 $now = gmdate('Y-m-d H:i:s');
 $plans = $engine->getActiveSubscriptionPlans();
 
@@ -2129,11 +2133,31 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                     </tr>
                                 </thead>
                                 <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                                    <?php foreach ($leads as $lead): ?>
+                                    <?php foreach ($leads as $lead):
+                                        $nfRaw = (int) ($lead['next_followup_at'] ?? 0);
+                                        $nfSec = $nfRaw > 9999999999 ? (int) floor($nfRaw / 1000) : $nfRaw;
+                                        $cooldownLeftSec = $nfSec > time() ? ($nfSec - time()) : 0;
+                                    ?>
                                         <tr>
                                             <td class="py-3 px-2">
-                                                <p class="font-bold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($lead['name']) ?></p>
-                                                <p class="text-xs text-slate-500"><?= htmlspecialchars($lead['phone_number']) ?></p>
+                                                <button type="button"
+                                                        onclick="openOasisClientHistory(<?= htmlspecialchars(json_encode((string) $lead['phone_number']), ENT_QUOTES) ?>, <?= htmlspecialchars(json_encode((string) $lead['name']), ENT_QUOTES) ?>)"
+                                                        class="text-left group">
+                                                    <p class="font-bold text-[#1A1D21] dark:text-white group-hover:text-[#1A73E8] transition"><?= htmlspecialchars($lead['name']) ?></p>
+                                                    <p class="text-xs text-[#1A73E8] dark:text-[#8AB4F8] group-hover:underline"><?= htmlspecialchars($lead['phone_number']) ?></p>
+                                                </button>
+                                                <?php if ($cooldownLeftSec > 0):
+                                                    $cdH = (int) floor($cooldownLeftSec / 3600);
+                                                    $cdM = (int) floor(($cooldownLeftSec % 3600) / 60);
+                                                ?>
+                                                    <span class="inline-block mt-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                                                        Cooldown: retry in <?= $cdH > 0 ? ($cdH . 'h ' . $cdM . 'm') : ($cdM . 'm') ?>
+                                                    </span>
+                                                <?php elseif ($nfSec > 0): ?>
+                                                    <span class="inline-block mt-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-[10px] font-bold">
+                                                        Ready for Follow-Up
+                                                    </span>
+                                                <?php endif; ?>
                                             </td>
                                             <td class="py-3 px-2 text-xs text-slate-500"><?= htmlspecialchars($lead['assigned_campaign'] ?: 'General') ?></td>
                                             <td class="py-3 px-2 text-xs text-slate-500"><?= htmlspecialchars($lead['agent_name'] ?: 'All Agents') ?></td>
@@ -2154,6 +2178,11 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         </div>
                     </div>
                 </div>
+                <?php
+                if (function_exists('renderOasisBulkSmsSection')) {
+                    renderOasisBulkSmsSection($pdo, $tenant, $csrfToken);
+                }
+                ?>
 
             <?php elseif ($activeTab === 'agents'): ?>
                 <!-- Multi-Phone Connection & Agents / SIM Devices -->
