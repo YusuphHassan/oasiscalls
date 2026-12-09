@@ -180,7 +180,13 @@ class PortalEngine
         $this->ensureColumn('tenants', 'billing_cycle', "TEXT DEFAULT 'monthly'");
         $this->ensureColumn('tenants', 'currency', "TEXT DEFAULT 'TZS'");
         $this->ensureColumn('tenants', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
+        $this->ensureColumn('tenants', 'business_phone', 'TEXT');
+        $this->ensureColumn('tenants', 'business_email', 'TEXT');
+        $this->ensureColumn('tenants', 'industry', 'TEXT');
+        $this->ensureColumn('tenants', 'country', "TEXT DEFAULT 'Tanzania'");
         $this->ensureColumn('portal_users', 'is_super_admin', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('portal_users', 'phone', 'TEXT');
+        $this->ensureColumn('portal_users', 'job_title', 'TEXT');
         $this->ensureColumn('leads', 'external_ref', 'TEXT');
         $this->ensureColumn('subscription_invoices', 'currency', "TEXT DEFAULT 'TZS'");
         $this->ensureColumn('subscription_invoices', 'amount_local', 'REAL DEFAULT 0');

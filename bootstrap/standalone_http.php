@@ -289,6 +289,32 @@ if ($method === 'POST' && $uri === '/agents') {
     exit;
 }
 
+if ($method === 'POST' && $uri === '/agents/rename') {
+    $agentId = (int) ($_POST['agent_id'] ?? 0);
+    $newName = trim((string) ($_POST['name'] ?? ''));
+    $newPhone = trim((string) ($_POST['phone_number'] ?? ''));
+    $simSlot = strtoupper(trim((string) ($_POST['tracked_sim_slot'] ?? '')));
+
+    if ($agentId <= 0 || $newName === '') {
+        $_SESSION['flash_error'] = 'Please enter a valid device name.';
+    } else {
+        $newName = mb_substr($newName, 0, 80);
+        $curStmt = $pdo->prepare("SELECT id, tracked_sim_slot FROM agents WHERE id = ? AND tenant_id = ? LIMIT 1");
+        $curStmt->execute([$agentId, $tenantId]);
+        $existing = $curStmt->fetch();
+        if (!$existing) {
+            $_SESSION['flash_error'] = 'Device not found for your account.';
+        } else {
+            $validSim = in_array($simSlot, ['BOTH', 'SIM_1', 'SIM_2'], true) ? $simSlot : (string) ($existing['tracked_sim_slot'] ?: 'BOTH');
+            $pdo->prepare("UPDATE agents SET name = ?, phone_number = ?, tracked_sim_slot = ?, updated_at = ? WHERE id = ? AND tenant_id = ?")
+                ->execute([$newName, $newPhone !== '' ? mb_substr($newPhone, 0, 40) : null, $validSim, $now, $agentId, $tenantId]);
+            $_SESSION['flash_status'] = "Device renamed to '{$newName}'.";
+        }
+    }
+    header('Location: /?tab=agents');
+    exit;
+}
+
 if ($method === 'POST' && $uri === '/agents/unpair') {
     $agentId = (int) ($_POST['agent_id'] ?? 0);
     if ($agentId > 0) {
@@ -533,6 +559,7 @@ if ($method === 'POST' && $uri === '/users/toggle') {
 if ($method === 'POST' && $uri === '/users/change-password') {
     $currentPass = (string) ($_POST['current_password'] ?? '');
     $newPass = (string) ($_POST['new_password'] ?? '');
+    $destTab = (($_POST['return_tab'] ?? '') === 'profile') ? 'profile' : 'users';
     if (!password_verify($currentPass, (string) $currentUser['password_hash'])) {
         $_SESSION['flash_error'] = 'Current password is incorrect.';
     } elseif (strlen($newPass) < 8 || !preg_match('/[A-Za-z]/', $newPass) || !preg_match('/[0-9]/', $newPass)) {
@@ -549,7 +576,90 @@ if ($method === 'POST' && $uri === '/users/change-password') {
         }
         $_SESSION['flash_status'] = 'Your password has been updated securely.';
     }
-    header('Location: /?tab=users');
+    header('Location: /?tab=' . $destTab);
+    exit;
+}
+
+if ($method === 'POST' && $uri === '/profile/update') {
+    $pName = trim((string) ($_POST['name'] ?? ''));
+    $pEmail = strtolower(trim((string) ($_POST['email'] ?? '')));
+    $pPhone = trim((string) ($_POST['phone'] ?? ''));
+    $pTitle = trim((string) ($_POST['job_title'] ?? ''));
+
+    if ($pName === '' || !filter_var($pEmail, FILTER_VALIDATE_EMAIL)) {
+        $_SESSION['flash_error'] = 'Please enter a valid full name and email address.';
+    } else {
+        $dupStmt = $pdo->prepare("SELECT id FROM portal_users WHERE LOWER(email) = ? AND id != ? LIMIT 1");
+        $dupStmt->execute([$pEmail, (int) $currentUser['id']]);
+        if ($dupStmt->fetchColumn()) {
+            $_SESSION['flash_error'] = 'That email address is already registered to another account.';
+        } else {
+            $pdo->prepare("UPDATE portal_users SET name = ?, email = ?, phone = ?, job_title = ?, updated_at = ? WHERE id = ?")
+                ->execute([
+                    mb_substr($pName, 0, 100),
+                    $pEmail,
+                    $pPhone !== '' ? mb_substr($pPhone, 0, 40) : null,
+                    $pTitle !== '' ? mb_substr($pTitle, 0, 80) : null,
+                    $now,
+                    (int) $currentUser['id'],
+                ]);
+            $_SESSION['flash_status'] = 'Your personal profile has been updated.';
+        }
+    }
+    header('Location: /?tab=profile');
+    exit;
+}
+
+if ($method === 'POST' && $uri === '/profile/organization') {
+    $canEditOrg = $isSuperAdmin || in_array(strtolower((string) ($currentUser['role'] ?? '')), ['owner', 'admin'], true);
+    if (!$canEditOrg) {
+        $_SESSION['flash_error'] = 'Only workspace owners or admins can update organization details.';
+    } else {
+        $orgName = trim((string) ($_POST['company_name'] ?? ''));
+        $bizPhone = trim((string) ($_POST['business_phone'] ?? ''));
+        $bizEmail = strtolower(trim((string) ($_POST['business_email'] ?? '')));
+        $industry = trim((string) ($_POST['industry'] ?? ''));
+        $country = trim((string) ($_POST['country'] ?? 'Tanzania')) ?: 'Tanzania';
+        $curr = strtoupper(trim((string) ($_POST['currency'] ?? 'TZS')));
+        if (!in_array($curr, ['TZS', 'KES', 'USD'], true)) {
+            $curr = 'TZS';
+        }
+        if ($orgName === '') {
+            $_SESSION['flash_error'] = 'Organization name cannot be empty.';
+        } elseif ($bizEmail !== '' && !filter_var($bizEmail, FILTER_VALIDATE_EMAIL)) {
+            $_SESSION['flash_error'] = 'Please enter a valid business email address.';
+        } else {
+            $pdo->prepare("
+                UPDATE tenants
+                SET name = ?, business_phone = ?, business_email = ?, industry = ?, country = ?, currency = ?, updated_at = ?
+                WHERE id = ?
+            ")->execute([
+                mb_substr($orgName, 0, 120),
+                $bizPhone !== '' ? mb_substr($bizPhone, 0, 40) : null,
+                $bizEmail !== '' ? $bizEmail : null,
+                $industry !== '' ? mb_substr($industry, 0, 80) : null,
+                mb_substr($country, 0, 60),
+                $curr,
+                $now,
+                $tenantId,
+            ]);
+            $_SESSION['flash_status'] = 'Organization profile updated successfully.';
+        }
+    }
+    header('Location: /?tab=profile');
+    exit;
+}
+
+if ($method === 'POST' && $uri === '/profile/revoke-other-sessions') {
+    $hadRemember = !empty($_COOKIE['oasis_remember']);
+    if (function_exists('oasisRevokeAllUserRememberTokens')) {
+        oasisRevokeAllUserRememberTokens($pdo, (int) $currentUser['id']);
+    }
+    if ($hadRemember && function_exists('oasisIssueRememberToken')) {
+        oasisIssueRememberToken($pdo, (int) $currentUser['id']);
+    }
+    $_SESSION['flash_status'] = 'Signed out of all other remembered devices.';
+    header('Location: /?tab=profile');
     exit;
 }
 
@@ -978,6 +1088,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         ['tab' => 'billing', 'label' => 'Plan & Billing', 'badge' => null, 'icon' => '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>'],
                         ['tab' => 'users', 'label' => 'Team', 'badge' => count($portalUsers), 'icon' => '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>'],
                         ['tab' => 'api', 'label' => 'API & Webhooks', 'badge' => null, 'icon' => '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>'],
+                        ['tab' => 'profile', 'label' => 'My Profile', 'badge' => null, 'icon' => '<path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/>'],
                         ['tab' => 'settings', 'label' => 'Settings', 'badge' => null, 'icon' => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>'],
                     ];
                 }
@@ -1032,10 +1143,10 @@ foreach ($rtStmt->fetchAll() as $rr) {
             <?php endif; ?>
 
             <div class="flex items-center justify-between gap-2 px-1">
-                <div class="min-w-0">
-                    <p class="text-xs font-medium text-[#202124] dark:text-white truncate"><?= htmlspecialchars($currentUser['name']) ?></p>
-                    <p class="text-[11px] text-[#5F6368] dark:text-slate-400 truncate"><?= $isSuperAdmin ? 'Super Admin' : ucfirst((string) $currentUser['role']) ?></p>
-                </div>
+                <a href="/?tab=profile" class="min-w-0 group" title="View & edit your profile">
+                    <p class="text-xs font-medium text-[#202124] dark:text-white group-hover:text-[#1A73E8] truncate transition"><?= htmlspecialchars($currentUser['name']) ?></p>
+                    <p class="text-[11px] text-[#5F6368] dark:text-slate-400 truncate"><?= $isSuperAdmin ? 'Super Admin' : ucfirst((string) $currentUser['role']) ?> · Profile</p>
+                </a>
                 <form method="POST" action="/logout">
                     <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
                     <button type="submit" class="px-2.5 py-1 rounded-lg text-xs font-medium text-[#5F6368] hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition">Sign out</button>
@@ -1066,6 +1177,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         'api' => 'API & Webhooks',
                         'billing' => 'Plan & Billing',
                         'users' => 'Team',
+                        'profile' => 'My Profile',
                         'settings' => 'Settings',
                         default => 'Overview',
                     } ?>
@@ -2112,7 +2224,15 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                     <?php foreach ($agents as $ag): ?>
                                         <tr>
                                             <td class="py-3 px-2">
-                                                <p class="font-bold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($ag['name']) ?></p>
+                                                <div class="flex items-center gap-1.5">
+                                                    <p class="font-bold text-[#1A1D21] dark:text-white"><?= htmlspecialchars($ag['name']) ?></p>
+                                                    <button type="button"
+                                                            onclick="openOasisRenameDevice(<?= (int) $ag['id'] ?>, <?= htmlspecialchars(json_encode((string) $ag['name']), ENT_QUOTES) ?>, <?= htmlspecialchars(json_encode((string) ($ag['phone_number'] ?? '')), ENT_QUOTES) ?>, <?= htmlspecialchars(json_encode((string) ($ag['tracked_sim_slot'] ?: 'BOTH')), ENT_QUOTES) ?>)"
+                                                            class="p-1 rounded-md text-slate-400 hover:text-[#1A73E8] hover:bg-[#E8F0FE] dark:hover:bg-[#1A73E8]/20 transition"
+                                                            title="Rename device">
+                                                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 113 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                                                    </button>
+                                                </div>
                                                 <p class="text-xs text-slate-500"><?= htmlspecialchars($ag['phone_number'] ?: '—') ?></p>
                                             </td>
                                             <td class="py-3 px-2">
@@ -2139,7 +2259,12 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                             <td class="py-3 px-2 font-extrabold text-[#29B6F6]"><?= (int) $ag['total_calls_count'] ?></td>
                                             <td class="py-3 px-2 text-xs text-slate-500 whitespace-nowrap"><?= htmlspecialchars($ag['last_sync_at'] ?: 'Never') ?></td>
                                             <td class="py-3 px-2 text-xs">
-                                                <div class="flex items-center gap-1.5">
+                                                <div class="flex flex-wrap items-center gap-1.5">
+                                                    <button type="button"
+                                                            onclick="openOasisRenameDevice(<?= (int) $ag['id'] ?>, <?= htmlspecialchars(json_encode((string) $ag['name']), ENT_QUOTES) ?>, <?= htmlspecialchars(json_encode((string) ($ag['phone_number'] ?? '')), ENT_QUOTES) ?>, <?= htmlspecialchars(json_encode((string) ($ag['tracked_sim_slot'] ?: 'BOTH')), ENT_QUOTES) ?>)"
+                                                            class="px-2 py-1 rounded-lg bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] hover:bg-[#1A73E8] hover:text-white font-bold transition">
+                                                        Rename
+                                                    </button>
                                                     <?php if (!empty($ag['device_uuid'])): ?>
                                                         <form method="POST" action="/agents/unpair">
                                                             <input type="hidden" name="agent_id" value="<?= (int) $ag['id'] ?>">
@@ -2492,6 +2617,193 @@ foreach ($rtStmt->fetchAll() as $rr) {
                     </div>
                 </div>
 
+            <?php elseif ($activeTab === 'profile'): ?>
+                <?php
+                $nameParts = preg_split('/\s+/', trim((string) ($currentUser['name'] ?? 'U'))) ?: ['U'];
+                $initials = strtoupper(substr($nameParts[0] ?? 'U', 0, 1) . (isset($nameParts[1]) ? substr($nameParts[1], 0, 1) : substr($nameParts[0] ?? '', 1, 1)));
+                $canEditOrg = $isSuperAdmin || in_array(strtolower((string) ($currentUser['role'] ?? '')), ['owner', 'admin'], true);
+                $activeRememberSessions = 0;
+                try {
+                    $rsStmt = $pdo->prepare("SELECT COUNT(*) FROM portal_remember_tokens WHERE user_id = ? AND expires_at >= ?");
+                    $rsStmt->execute([(int) $currentUser['id'], time()]);
+                    $activeRememberSessions = (int) ($rsStmt->fetchColumn() ?: 0);
+                } catch (\Throwable $ignored) {}
+                ?>
+                <div class="space-y-6">
+                    <!-- Profile Summary Header Card -->
+                    <div class="rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 flex flex-col md:flex-row md:items-center md:justify-between gap-5">
+                        <div class="flex items-center gap-4 min-w-0">
+                            <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#061826] via-[#0B2235] to-[#0288D1] text-white flex items-center justify-center text-xl font-extrabold shadow-md shrink-0">
+                                <?= htmlspecialchars($initials ?: 'U') ?>
+                            </div>
+                            <div class="min-w-0">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <h2 class="text-lg font-bold text-[#202124] dark:text-white truncate"><?= htmlspecialchars((string) $currentUser['name']) ?></h2>
+                                    <span class="px-2.5 py-0.5 rounded-full bg-[#E8F0FE] dark:bg-[#1A73E8]/20 text-[#1967D2] dark:text-[#8AB4F8] text-[11px] font-bold uppercase">
+                                        <?= htmlspecialchars((string) ($isSuperAdmin ? 'Super Admin' : $currentUser['role'])) ?>
+                                    </span>
+                                </div>
+                                <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-0.5 truncate">
+                                    <?= htmlspecialchars((string) $currentUser['email']) ?>
+                                    <?php if (!empty($currentUser['job_title'])): ?>
+                                        · <?= htmlspecialchars((string) $currentUser['job_title']) ?>
+                                    <?php endif; ?>
+                                    · <strong><?= htmlspecialchars((string) $tenant['name']) ?></strong>
+                                </p>
+                                <p class="text-[11px] text-[#5F6368] dark:text-slate-400 mt-1">
+                                    Member since <?= htmlspecialchars(substr((string) ($currentUser['created_at'] ?? ''), 0, 10) ?: '—') ?>
+                                    · Last sign-in: <?= htmlspecialchars((string) ($currentUser['last_login_at'] ?: 'Now')) ?>
+                                </p>
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-3 gap-3 shrink-0 text-center">
+                            <div class="px-3.5 py-2.5 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E]">
+                                <p class="text-base font-bold text-[#202124] dark:text-white"><?= $pairedDevicesCount ?>/<?= (int) $activePlan['max_agents'] ?></p>
+                                <p class="text-[10px] text-[#5F6368] dark:text-slate-400 font-medium">Phones</p>
+                            </div>
+                            <div class="px-3.5 py-2.5 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E]">
+                                <p class="text-base font-bold text-[#202124] dark:text-white"><?= number_format(count($allCalls)) ?></p>
+                                <p class="text-[10px] text-[#5F6368] dark:text-slate-400 font-medium">Synced Calls</p>
+                            </div>
+                            <div class="px-3.5 py-2.5 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E]">
+                                <p class="text-base font-bold text-[#1A73E8] dark:text-[#8AB4F8]"><?= htmlspecialchars((string) $activePlan['name']) ?></p>
+                                <p class="text-[10px] text-[#5F6368] dark:text-slate-400 font-medium">Plan</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Personal Details + Organization Profile -->
+                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                        <div class="rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
+                            <h3 class="text-base font-bold text-[#202124] dark:text-white mb-1">Personal Details</h3>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400 mb-4">Keep your name, contact phone, job title, and sign-in email up to date.</p>
+                            <form method="POST" action="/profile/update" class="space-y-3.5">
+                                <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                                <div>
+                                    <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Full Name</label>
+                                    <input type="text" name="name" required value="<?= htmlspecialchars((string) $currentUser['name']) ?>"
+                                           class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#1A73E8]">
+                                </div>
+                                <div>
+                                    <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Work Email</label>
+                                    <input type="email" name="email" required value="<?= htmlspecialchars((string) $currentUser['email']) ?>"
+                                           class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#1A73E8]">
+                                </div>
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                                    <div>
+                                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Phone Number</label>
+                                        <input type="text" name="phone" value="<?= htmlspecialchars((string) ($currentUser['phone'] ?? '')) ?>" placeholder="e.g. +255 7XX XXX XXX"
+                                               class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#1A73E8]">
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Job Title / Department</label>
+                                        <input type="text" name="job_title" value="<?= htmlspecialchars((string) ($currentUser['job_title'] ?? '')) ?>" placeholder="e.g. Sales Manager"
+                                               class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#1A73E8]">
+                                    </div>
+                                </div>
+                                <button type="submit" class="px-5 py-2.5 rounded-xl bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-bold transition">
+                                    Save Personal Details
+                                </button>
+                            </form>
+                        </div>
+
+                        <div class="rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
+                            <div class="flex items-center justify-between gap-2 mb-1">
+                                <h3 class="text-base font-bold text-[#202124] dark:text-white">Organization Profile</h3>
+                                <?php if (!$canEditOrg): ?>
+                                    <span class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold text-slate-500">Read-only</span>
+                                <?php endif; ?>
+                            </div>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400 mb-4">Company details shown on reports, PDF exports, and billing invoices.</p>
+                            <form method="POST" action="/profile/organization" class="space-y-3.5">
+                                <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                                <div>
+                                    <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Company / Organization Name</label>
+                                    <input type="text" name="company_name" required <?= $canEditOrg ? '' : 'disabled' ?> value="<?= htmlspecialchars((string) $tenant['name']) ?>"
+                                           class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm disabled:opacity-60 focus:outline-none focus:border-[#1A73E8]">
+                                </div>
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                                    <div>
+                                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Business Phone</label>
+                                        <input type="text" name="business_phone" <?= $canEditOrg ? '' : 'disabled' ?> value="<?= htmlspecialchars((string) ($tenant['business_phone'] ?? '')) ?>" placeholder="e.g. +255 22 ..."
+                                               class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm disabled:opacity-60 focus:outline-none focus:border-[#1A73E8]">
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Business Email</label>
+                                        <input type="email" name="business_email" <?= $canEditOrg ? '' : 'disabled' ?> value="<?= htmlspecialchars((string) ($tenant['business_email'] ?? '')) ?>" placeholder="info@company.co.tz"
+                                               class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm disabled:opacity-60 focus:outline-none focus:border-[#1A73E8]">
+                                    </div>
+                                </div>
+                                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                    <div>
+                                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Industry</label>
+                                        <input type="text" name="industry" <?= $canEditOrg ? '' : 'disabled' ?> value="<?= htmlspecialchars((string) ($tenant['industry'] ?? '')) ?>" placeholder="e.g. Sales, Logistics"
+                                               class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2.5 text-sm disabled:opacity-60 focus:outline-none focus:border-[#1A73E8]">
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Country</label>
+                                        <input type="text" name="country" <?= $canEditOrg ? '' : 'disabled' ?> value="<?= htmlspecialchars((string) ($tenant['country'] ?? 'Tanzania')) ?>"
+                                               class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2.5 text-sm disabled:opacity-60 focus:outline-none focus:border-[#1A73E8]">
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Currency</label>
+                                        <select name="currency" <?= $canEditOrg ? '' : 'disabled' ?> class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2.5 text-sm disabled:opacity-60">
+                                            <option value="TZS" <?= $currency === 'TZS' ? 'selected' : '' ?>>TZS</option>
+                                            <option value="KES" <?= $currency === 'KES' ? 'selected' : '' ?>>KES</option>
+                                            <option value="USD" <?= $currency === 'USD' ? 'selected' : '' ?>>USD ($)</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <?php if ($canEditOrg): ?>
+                                    <button type="submit" class="px-5 py-2.5 rounded-xl bg-[#061826] dark:bg-[#29B6F6] text-white dark:text-[#061826] text-xs font-bold hover:opacity-95 transition">
+                                        Save Organization Profile
+                                    </button>
+                                <?php endif; ?>
+                            </form>
+                        </div>
+                    </div>
+
+                    <!-- Password & Active Sessions Security -->
+                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                        <div class="rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
+                            <h3 class="text-base font-bold text-[#202124] dark:text-white mb-1">Change Password</h3>
+                            <p class="text-xs text-[#5F6368] dark:text-slate-400 mb-4">Use at least 8 characters with both letters and numbers.</p>
+                            <form method="POST" action="/users/change-password" class="space-y-3">
+                                <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                                <input type="hidden" name="return_tab" value="profile">
+                                <input type="password" name="current_password" required placeholder="Current Password"
+                                       class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm">
+                                <input type="password" name="new_password" required minlength="8" placeholder="New Password (8+ chars, letters &amp; numbers)"
+                                       class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm">
+                                <button type="submit" class="px-5 py-2.5 rounded-xl bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-bold transition">
+                                    Update Password
+                                </button>
+                            </form>
+                        </div>
+
+                        <div class="rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 flex flex-col justify-between gap-4">
+                            <div>
+                                <h3 class="text-base font-bold text-[#202124] dark:text-white mb-1">Active Remembered Sessions</h3>
+                                <p class="text-xs text-[#5F6368] dark:text-slate-400">
+                                    You currently have <strong><?= $activeRememberSessions ?></strong> remembered browser session(s) signed in with "Remember me".
+                                </p>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-3">
+                                <form method="POST" action="/profile/revoke-other-sessions">
+                                    <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                                    <button type="submit" class="px-4 py-2.5 rounded-xl border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 text-xs font-bold transition">
+                                        Sign Out All Other Devices
+                                    </button>
+                                </form>
+                                <a href="/?tab=agents" class="px-4 py-2.5 rounded-xl bg-[#F8F9FA] dark:bg-[#13161B] border border-[#DADCE0] dark:border-[#2D333E] text-xs font-semibold text-[#3C4043] dark:text-slate-200 hover:bg-[#F1F3F4] transition">
+                                    Manage Connected Phones &rarr;
+                                </a>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
             <?php else: ?>
                 <!-- Workspace Settings -->
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -2599,11 +2911,51 @@ foreach ($rtStmt->fetchAll() as $rr) {
                 <a href="/?tab=api" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">ERP / Ops API</a>
                 <a href="/?tab=billing" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Subscription Plans</a>
                 <a href="/?tab=users" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Team Users</a>
+                <a href="/?tab=profile" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">My Profile</a>
                 <a href="/?tab=settings" class="p-3 rounded-xl bg-slate-50 dark:bg-[#1A2232]">Settings</a>
                 <?php if ($isSuperAdmin): ?>
                     <a href="/?tab=superadmin" class="col-span-2 p-3 rounded-xl bg-orange-500/15 text-[#F47F16]">Super Admin Control Center</a>
                 <?php endif; ?>
             </div>
+        </div>
+    </div>
+
+    <!-- Rename / Edit Connected Device Modal -->
+    <div id="oasisRenameDeviceModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4" onclick="if(event.target===this) closeOasisRenameDevice()">
+        <div class="w-full max-w-md rounded-2xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] shadow-2xl p-6 space-y-4">
+            <div class="flex items-center justify-between">
+                <div>
+                    <h3 class="text-base font-bold text-[#202124] dark:text-white">Rename Connected Device</h3>
+                    <p class="text-xs text-[#5F6368] dark:text-slate-400">Update the label, work SIM number, or SIM tracking policy.</p>
+                </div>
+                <button type="button" onclick="closeOasisRenameDevice()" class="w-8 h-8 rounded-full hover:bg-[#F1F3F4] dark:hover:bg-white/10 text-[#5F6368] dark:text-slate-300 flex items-center justify-center text-xl">&times;</button>
+            </div>
+            <form method="POST" action="/agents/rename" class="space-y-3.5">
+                <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                <input type="hidden" name="agent_id" id="renameDeviceId" value="">
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Device / Staff Name</label>
+                    <input type="text" name="name" id="renameDeviceName" required maxlength="80" placeholder="e.g. Reception Desk Phone"
+                           class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#1A73E8]">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Work SIM Number (Optional)</label>
+                    <input type="text" name="phone_number" id="renameDevicePhone" maxlength="40" placeholder="e.g. +255 7XX XXX XXX"
+                           class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#1A73E8]">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">SIM Tracking Policy</label>
+                    <select name="tracked_sim_slot" id="renameDeviceSim" class="w-full rounded-xl border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3.5 py-2.5 text-sm">
+                        <option value="BOTH">Track Both SIMs</option>
+                        <option value="SIM_1">Track SIM 1 Only</option>
+                        <option value="SIM_2">Track SIM 2 Only</option>
+                    </select>
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-2">
+                    <button type="button" onclick="closeOasisRenameDevice()" class="px-4 py-2 rounded-xl border border-[#DADCE0] dark:border-[#2D333E] text-xs font-semibold text-[#5F6368] dark:text-slate-300 hover:bg-[#F1F3F4] dark:hover:bg-white/5 transition">Cancel</button>
+                    <button type="submit" class="px-5 py-2 rounded-xl bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-bold transition">Save Device</button>
+                </div>
+            </form>
         </div>
     </div>
 
@@ -2828,6 +3180,18 @@ foreach ($rtStmt->fetchAll() as $rr) {
         }
         function toggleMobileMoreSheet() {
             document.getElementById('mobileMoreSheet')?.classList.toggle('hidden');
+        }
+        function openOasisRenameDevice(id, name, phone, simSlot) {
+            document.getElementById('renameDeviceId').value = id;
+            document.getElementById('renameDeviceName').value = name || '';
+            document.getElementById('renameDevicePhone').value = phone || '';
+            const simEl = document.getElementById('renameDeviceSim');
+            if (simEl) simEl.value = ['BOTH', 'SIM_1', 'SIM_2'].includes(simSlot) ? simSlot : 'BOTH';
+            document.getElementById('oasisRenameDeviceModal')?.classList.remove('hidden');
+            setTimeout(() => document.getElementById('renameDeviceName')?.focus(), 50);
+        }
+        function closeOasisRenameDevice() {
+            document.getElementById('oasisRenameDeviceModal')?.classList.add('hidden');
         }
         (function initOasisSecurityCsrf() {
             const meta = document.querySelector('meta[name="csrf-token"]');
