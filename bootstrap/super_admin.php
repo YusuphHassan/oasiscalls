@@ -65,6 +65,13 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
         exit;
     }
 
+    if ($method === 'GET' && $uri === '/superadmin/gateways/export-history') {
+        if (function_exists('oasisExportSuperAdminMessageHistoryCsv')) {
+            oasisExportSuperAdminMessageHistoryCsv($engine->pdo);
+        }
+        exit;
+    }
+
     if ($method !== 'POST') {
         header('Location: /?tab=' . urlencode($returnTab));
         exit;

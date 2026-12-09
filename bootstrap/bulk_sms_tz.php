@@ -98,7 +98,7 @@ function oasisGetPlatformGatewayConfig(PDO $pdo): array
 }
 
 /**
- * Load per-tenant follow-up automation preferences (NO API keys stored here).
+ * Load per-tenant follow-up automation preferences (including client's own SMS Sender ID & WhatsApp sender/template config).
  */
 function oasisGetTenantFollowupSettings(PDO $pdo, array $tenant): array
 {
@@ -107,6 +107,13 @@ function oasisGetTenantFollowupSettings(PDO $pdo, array $tenant): array
         'tenant_id' => $tenantId,
         'is_enabled' => 0,
         'whatsapp_enabled' => 0,
+        'sender_id' => '',
+        'whatsapp_access_token' => '',
+        'whatsapp_phone_number_id' => '',
+        'whatsapp_message_mode' => 'template',
+        'whatsapp_template_name' => '',
+        'whatsapp_template_language' => 'en_US',
+        'whatsapp_template_params' => '',
         'trigger_unanswered_outbound' => 1,
         'trigger_missed_inbound' => 0,
         'auto_queue_leads' => 1,
@@ -129,6 +136,51 @@ function oasisGetTenantFollowupSettings(PDO $pdo, array $tenant): array
     } catch (\Throwable $ignored) {
     }
     return $defaults;
+}
+
+/**
+ * Resolve effective BulkSMS & Ghala WhatsApp config for a specific client workspace.
+ * Uses the client's own Sender ID / WhatsApp token / Phone Number ID / Template when filled,
+ * falling back cleanly to Super Admin platform credentials.
+ */
+function oasisResolveTenantEffectiveGateways(array $platformGw, array $tenantCfg): array
+{
+    $clientSender = trim((string) ($tenantCfg['sender_id'] ?? ''));
+    $effectiveSender = $clientSender !== '' ? $clientSender : trim((string) ($platformGw['bulksms']['sender_id'] ?? ''));
+
+    $clientWaToken = trim((string) ($tenantCfg['whatsapp_access_token'] ?? ''));
+    $clientWaPhoneId = trim((string) ($tenantCfg['whatsapp_phone_number_id'] ?? ''));
+    $clientWaTpl = trim((string) ($tenantCfg['whatsapp_template_name'] ?? ''));
+    $clientWaLang = trim((string) ($tenantCfg['whatsapp_template_language'] ?? ''));
+    $clientWaMode = strtolower(trim((string) ($tenantCfg['whatsapp_message_mode'] ?? '')));
+    $clientWaParams = trim((string) ($tenantCfg['whatsapp_template_params'] ?? ''));
+
+    $hasClientWaToken = $clientWaToken !== '';
+    $effectiveWaToken = $hasClientWaToken ? $clientWaToken : trim((string) ($platformGw['ghala']['access_token'] ?? ''));
+    $effectiveWaPhoneId = $clientWaPhoneId !== '' ? $clientWaPhoneId : trim((string) ($platformGw['ghala']['phone_number_id'] ?? ''));
+    $effectiveWaMode = in_array($clientWaMode, ['template', 'text'], true) ? $clientWaMode : ($platformGw['ghala']['message_mode'] ?? 'template');
+    $effectiveWaTpl = $clientWaTpl !== '' ? $clientWaTpl : trim((string) ($platformGw['ghala']['template_name'] ?? ''));
+    $effectiveWaLang = $clientWaLang !== '' ? $clientWaLang : trim((string) ($platformGw['ghala']['template_language'] ?? 'en_US'));
+    $effectiveWaParams = ($clientWaTpl !== '') ? $clientWaParams : (string) ($platformGw['ghala']['template_params'] ?? '');
+
+    return [
+        'bulksms' => [
+            'ready' => $platformGw['bulksms']['enabled'] && trim((string) $platformGw['bulksms']['api_key']) !== '' && $effectiveSender !== '',
+            'base_url' => (string) $platformGw['bulksms']['base_url'],
+            'api_key' => (string) $platformGw['bulksms']['api_key'],
+            'sender_id' => $effectiveSender,
+        ],
+        'ghala' => [
+            'ready' => ($hasClientWaToken || $platformGw['ghala']['enabled']) && $effectiveWaToken !== '',
+            'base_url' => (string) $platformGw['ghala']['base_url'],
+            'access_token' => $effectiveWaToken,
+            'phone_number_id' => $effectiveWaPhoneId,
+            'message_mode' => $effectiveWaMode,
+            'template_name' => $effectiveWaTpl,
+            'template_language' => $effectiveWaLang ?: 'en_US',
+            'template_params' => $effectiveWaParams,
+        ],
+    ];
 }
 
 function oasisRenderSmsTemplate(string $template, array $vars): string
@@ -418,16 +470,12 @@ function oasisProcessCallAutoFollowUps(
     }
 
     $tenantCfg = oasisGetTenantFollowupSettings($pdo, $tenant);
-    $gw = oasisGetPlatformGatewayConfig($pdo);
+    $platformGw = oasisGetPlatformGatewayConfig($pdo);
+    $gw = oasisResolveTenantEffectiveGateways($platformGw, $tenantCfg);
 
     $autoQueue = (int) ($tenantCfg['auto_queue_leads'] ?? 1) === 1;
-    $smsActive = (int) ($tenantCfg['is_enabled'] ?? 0) === 1
-        && $gw['bulksms']['enabled']
-        && trim($gw['bulksms']['api_key']) !== ''
-        && trim($gw['bulksms']['sender_id']) !== '';
-    $waActive = (int) ($tenantCfg['whatsapp_enabled'] ?? 0) === 1
-        && $gw['ghala']['enabled']
-        && trim($gw['ghala']['access_token']) !== '';
+    $smsActive = (int) ($tenantCfg['is_enabled'] ?? 0) === 1 && $gw['bulksms']['ready'];
+    $waActive = (int) ($tenantCfg['whatsapp_enabled'] ?? 0) === 1 && $gw['ghala']['ready'];
 
     $trigOutbound = (int) ($tenantCfg['trigger_unanswered_outbound'] ?? 1) === 1;
     $trigInbound = (int) ($tenantCfg['trigger_missed_inbound'] ?? 0) === 1;
@@ -586,6 +634,9 @@ function oasisProcessCallAutoFollowUps(
                 $label = ($gw['ghala']['message_mode'] === 'template' && $gw['ghala']['template_name'] !== '')
                     ? ('[Template: ' . $gw['ghala']['template_name'] . '] ' . $msgText)
                     : $msgText;
+                $waSenderLabel = $gw['ghala']['phone_number_id'] !== ''
+                    ? ('WA #' . substr($gw['ghala']['phone_number_id'], -6))
+                    : ($gw['ghala']['template_name'] !== '' ? $gw['ghala']['template_name'] : 'Ghala WA');
                 $pdo->prepare("
                     INSERT INTO sms_followup_logs (
                         tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
@@ -593,7 +644,7 @@ function oasisProcessCallAutoFollowUps(
                     ) VALUES (?, ?, ?, 'WHATSAPP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ")->execute([
                     $tenantId, $agentId ?: null, (int) ($call['call_log_id'] ?? 0) ?: null,
-                    $clientPhone, $msisdn, $triggerType, mb_substr($label, 0, 500), 'Ghala WA', $ref,
+                    $clientPhone, $msisdn, $triggerType, mb_substr($label, 0, 500), mb_substr($waSenderLabel, 0, 40), $ref,
                     $status, (int) ($res['http_status'] ?? 0),
                     substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $nowIso,
                 ]);
@@ -793,7 +844,7 @@ function handleOasisSuperAdminGatewayActions(PortalEngine $engine, array $curren
 }
 
 /**
- * Client Workspace POST action (preferences only — NO API keys handled on client side).
+ * Client Workspace POST action (client toggles SMS/WhatsApp on/off and fills their own Sender ID & WhatsApp sender/template details).
  */
 function handleOasisBulkSmsActions(PortalEngine $engine, array $tenant, int $tenantId, string $method, string $uri): void
 {
@@ -807,6 +858,17 @@ function handleOasisBulkSmsActions(PortalEngine $engine, array $tenant, int $ten
 
     $smsEnabled = !empty($_POST['is_enabled']) ? 1 : 0;
     $waEnabled = !empty($_POST['whatsapp_enabled']) ? 1 : 0;
+    $senderId = substr(trim((string) ($_POST['sender_id'] ?? '')), 0, 20);
+    $newWaTok = trim((string) ($_POST['whatsapp_access_token'] ?? ''));
+    $clearWaTok = !empty($_POST['clear_whatsapp_token']);
+    $waToken = $clearWaTok ? '' : ($newWaTok !== '' ? $newWaTok : (string) ($existing['whatsapp_access_token'] ?? ''));
+    $waPhoneId = substr(trim((string) ($_POST['whatsapp_phone_number_id'] ?? '')), 0, 64);
+    $waModeRaw = strtolower(trim((string) ($_POST['whatsapp_message_mode'] ?? 'template')));
+    $waMode = in_array($waModeRaw, ['template', 'text'], true) ? $waModeRaw : 'template';
+    $waTplName = substr(trim((string) ($_POST['whatsapp_template_name'] ?? '')), 0, 120);
+    $waTplLang = substr(trim((string) ($_POST['whatsapp_template_language'] ?? 'en_US')) ?: 'en_US', 0, 20);
+    $waTplParams = substr(trim((string) ($_POST['whatsapp_template_params'] ?? '')), 0, 200);
+
     $trigOut = !empty($_POST['trigger_unanswered_outbound']) ? 1 : 0;
     $trigIn = !empty($_POST['trigger_missed_inbound']) ? 1 : 0;
     $autoQueue = !empty($_POST['auto_queue_leads']) ? 1 : 0;
@@ -817,13 +879,22 @@ function handleOasisBulkSmsActions(PortalEngine $engine, array $tenant, int $ten
 
     $pdo->prepare("
         INSERT INTO sms_automation_settings (
-            tenant_id, is_enabled, whatsapp_enabled,
+            tenant_id, is_enabled, whatsapp_enabled, sender_id,
+            whatsapp_access_token, whatsapp_phone_number_id, whatsapp_message_mode,
+            whatsapp_template_name, whatsapp_template_language, whatsapp_template_params,
             trigger_unanswered_outbound, trigger_missed_inbound, auto_queue_leads,
             cooldown_hours, sms_cooldown_hours, outbound_template, inbound_template, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(tenant_id) DO UPDATE SET
             is_enabled = excluded.is_enabled,
             whatsapp_enabled = excluded.whatsapp_enabled,
+            sender_id = excluded.sender_id,
+            whatsapp_access_token = excluded.whatsapp_access_token,
+            whatsapp_phone_number_id = excluded.whatsapp_phone_number_id,
+            whatsapp_message_mode = excluded.whatsapp_message_mode,
+            whatsapp_template_name = excluded.whatsapp_template_name,
+            whatsapp_template_language = excluded.whatsapp_template_language,
+            whatsapp_template_params = excluded.whatsapp_template_params,
             trigger_unanswered_outbound = excluded.trigger_unanswered_outbound,
             trigger_missed_inbound = excluded.trigger_missed_inbound,
             auto_queue_leads = excluded.auto_queue_leads,
@@ -833,13 +904,90 @@ function handleOasisBulkSmsActions(PortalEngine $engine, array $tenant, int $ten
             inbound_template = excluded.inbound_template,
             updated_at = excluded.updated_at
     ")->execute([
-        $tenantId, $smsEnabled, $waEnabled, $trigOut, $trigIn, $autoQueue,
-        $cooldownHrs, $msgCooldownHrs, $outTpl, $inTpl, $now,
+        $tenantId, $smsEnabled, $waEnabled, $senderId,
+        $waToken, $waPhoneId, $waMode, $waTplName, $waTplLang, $waTplParams,
+        $trigOut, $trigIn, $autoQueue, $cooldownHrs, $msgCooldownHrs, $outTpl, $inTpl, $now,
     ]);
 
-    $_SESSION['flash_status'] = 'Saved automated follow-up settings (SMS: ' . ($smsEnabled ? 'ON' : 'OFF') . ', WhatsApp: ' . ($waEnabled ? 'ON' : 'OFF') . ", Dialer Cooldown: {$cooldownHrs}h).";
+    $_SESSION['flash_status'] = 'Saved notification settings (SMS: ' . ($smsEnabled ? 'ON' : 'OFF') . ($senderId !== '' ? " [{$senderId}]" : '') . ', WhatsApp: ' . ($waEnabled ? 'ON' : 'OFF') . ", Dialer Cooldown: {$cooldownHrs}h).";
     header('Location: /?tab=leads#bulksms-tz');
     exit;
+}
+
+/**
+ * Query filtered Platform Message History (both Bulk SMS & WhatsApp) for Super Admin.
+ */
+function oasisQuerySuperAdminMessageHistory(PDO $pdo, array $filters, int $limit = 200): array
+{
+    $channel = strtoupper(trim((string) ($filters['channel'] ?? 'ALL')));
+    $status = strtoupper(trim((string) ($filters['status'] ?? 'ALL')));
+    $tenantFilter = (int) ($filters['tenant_id'] ?? 0);
+    $q = trim((string) ($filters['q'] ?? ''));
+
+    $sql = "
+        SELECT l.*, t.name AS tenant_name
+        FROM sms_followup_logs l
+        LEFT JOIN tenants t ON t.id = l.tenant_id
+        WHERE 1=1
+    ";
+    $params = [];
+    if (in_array($channel, ['SMS', 'WHATSAPP'], true)) {
+        $sql .= " AND UPPER(COALESCE(l.channel, 'SMS')) = ?";
+        $params[] = $channel;
+    }
+    if (in_array($status, ['SENT', 'FAILED'], true)) {
+        $sql .= " AND UPPER(l.status) = ?";
+        $params[] = $status;
+    }
+    if ($tenantFilter > 0) {
+        $sql .= " AND l.tenant_id = ?";
+        $params[] = $tenantFilter;
+    }
+    if ($q !== '') {
+        $sql .= " AND (l.msisdn LIKE ? OR l.client_phone LIKE ? OR l.sender_id LIKE ? OR l.message_text LIKE ? OR l.reference LIKE ? OR l.response_snippet LIKE ? OR COALESCE(t.name,'') LIKE ?)";
+        $like = '%' . $q . '%';
+        array_push($params, $like, $like, $like, $like, $like, $like, $like);
+    }
+    $sql .= " ORDER BY l.id DESC LIMIT " . max(1, min(1000, $limit));
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    return $stmt->fetchAll();
+}
+
+/**
+ * Export filtered Super Admin SMS & WhatsApp Message History as a formula-safe CSV.
+ */
+function oasisExportSuperAdminMessageHistoryCsv(PDO $pdo): void
+{
+    $rows = oasisQuerySuperAdminMessageHistory($pdo, [
+        'channel' => $_GET['mh_channel'] ?? 'ALL',
+        'status' => $_GET['mh_status'] ?? 'ALL',
+        'tenant_id' => $_GET['mh_tenant'] ?? 0,
+        'q' => $_GET['mh_q'] ?? '',
+    ], 1000);
+
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="oasis_message_history_' . gmdate('Ymd_His') . '.csv"');
+    $out = fopen('php://output', 'w');
+    fputcsv($out, ['ID', 'Time (UTC)', 'Channel', 'Client Account', 'Sender / Template', 'Recipient (MSISDN)', 'Trigger', 'Status', 'HTTP', 'Reference', 'Message', 'Gateway Response']);
+    $safe = fn ($v) => function_exists('oasisCsvSafeCell') ? oasisCsvSafeCell($v) : (string) ($v ?? '');
+    foreach ($rows as $r) {
+        fputcsv($out, [
+            $r['id'],
+            $safe($r['created_at']),
+            $safe($r['channel'] ?: 'SMS'),
+            $safe($r['tenant_name'] ?: 'Platform'),
+            $safe($r['sender_id']),
+            $safe($r['msisdn']),
+            $safe($r['trigger_type']),
+            $safe($r['status']),
+            $r['http_status'] ?? '',
+            $safe($r['reference']),
+            $safe($r['message_text']),
+            $safe($r['response_snippet']),
+        ]);
+    }
+    fclose($out);
 }
 
 /**
@@ -854,15 +1002,63 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
     $fetchedTemplates = $_SESSION['sa_ghala_templates'] ?? null;
     unset($_SESSION['sa_ghala_templates']);
 
-    $logs = $pdo->query("
-        SELECT l.*, t.name AS tenant_name
-        FROM sms_followup_logs l
-        LEFT JOIN tenants t ON t.id = l.tenant_id
-        ORDER BY l.id DESC
-        LIMIT 40
-    ")->fetchAll();
+    $mhChannel = strtoupper(trim((string) ($_GET['mh_channel'] ?? 'ALL')));
+    if (!in_array($mhChannel, ['ALL', 'SMS', 'WHATSAPP'], true)) {
+        $mhChannel = 'ALL';
+    }
+    $mhStatus = strtoupper(trim((string) ($_GET['mh_status'] ?? 'ALL')));
+    if (!in_array($mhStatus, ['ALL', 'SENT', 'FAILED'], true)) {
+        $mhStatus = 'ALL';
+    }
+    $mhTenant = (int) ($_GET['mh_tenant'] ?? 0);
+    $mhSearch = trim((string) ($_GET['mh_q'] ?? ''));
+
+    $logs = oasisQuerySuperAdminMessageHistory($pdo, [
+        'channel' => $mhChannel,
+        'status' => $mhStatus,
+        'tenant_id' => $mhTenant,
+        'q' => $mhSearch,
+    ], 200);
+
+    $tenantsList = $pdo->query("SELECT id, name FROM tenants ORDER BY name ASC")->fetchAll();
+    $smsSentTotal = (int) ($pdo->query("SELECT COUNT(*) FROM sms_followup_logs WHERE UPPER(COALESCE(channel,'SMS')) = 'SMS' AND status = 'SENT'")->fetchColumn() ?: 0);
+    $smsSent24h = (int) ($pdo->query("SELECT COUNT(*) FROM sms_followup_logs WHERE UPPER(COALESCE(channel,'SMS')) = 'SMS' AND status = 'SENT' AND created_at >= datetime('now', '-24 hours')")->fetchColumn() ?: 0);
+    $smsFailTotal = (int) ($pdo->query("SELECT COUNT(*) FROM sms_followup_logs WHERE UPPER(COALESCE(channel,'SMS')) = 'SMS' AND status = 'FAILED'")->fetchColumn() ?: 0);
+    $waSentTotal = (int) ($pdo->query("SELECT COUNT(*) FROM sms_followup_logs WHERE UPPER(COALESCE(channel,'SMS')) = 'WHATSAPP' AND status = 'SENT'")->fetchColumn() ?: 0);
+    $waSent24h = (int) ($pdo->query("SELECT COUNT(*) FROM sms_followup_logs WHERE UPPER(COALESCE(channel,'SMS')) = 'WHATSAPP' AND status = 'SENT' AND created_at >= datetime('now', '-24 hours')")->fetchColumn() ?: 0);
+    $waFailTotal = (int) ($pdo->query("SELECT COUNT(*) FROM sms_followup_logs WHERE UPPER(COALESCE(channel,'SMS')) = 'WHATSAPP' AND status = 'FAILED'")->fetchColumn() ?: 0);
+
+    $exportQuery = http_build_query([
+        'mh_channel' => $mhChannel,
+        'mh_status' => $mhStatus,
+        'mh_tenant' => $mhTenant,
+        'mh_q' => $mhSearch,
+    ]);
     ?>
     <div class="space-y-6">
+        <!-- Messaging Overview KPIs (Bulk SMS + WhatsApp) -->
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-4">
+                <p class="text-[11px] font-semibold text-[#5F6368] dark:text-slate-400">Bulk SMS Sent</p>
+                <p class="text-2xl font-bold text-[#0288D1] dark:text-[#38BDF8] mt-1"><?= number_format($smsSentTotal) ?></p>
+                <p class="text-[11px] text-[#5F6368] dark:text-slate-400 mt-0.5"><?= number_format($smsSent24h) ?> in last 24h</p>
+            </div>
+            <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-4">
+                <p class="text-[11px] font-semibold text-[#5F6368] dark:text-slate-400">WhatsApp Sent</p>
+                <p class="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-1"><?= number_format($waSentTotal) ?></p>
+                <p class="text-[11px] text-[#5F6368] dark:text-slate-400 mt-0.5"><?= number_format($waSent24h) ?> in last 24h</p>
+            </div>
+            <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-4">
+                <p class="text-[11px] font-semibold text-[#5F6368] dark:text-slate-400">Bulk SMS Failed</p>
+                <p class="text-2xl font-bold <?= $smsFailTotal > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[#202124] dark:text-white' ?> mt-1"><?= number_format($smsFailTotal) ?></p>
+                <p class="text-[11px] text-[#5F6368] dark:text-slate-400 mt-0.5">All-time failures</p>
+            </div>
+            <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-4">
+                <p class="text-[11px] font-semibold text-[#5F6368] dark:text-slate-400">WhatsApp Failed</p>
+                <p class="text-2xl font-bold <?= $waFailTotal > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[#202124] dark:text-white' ?> mt-1"><?= number_format($waFailTotal) ?></p>
+                <p class="text-[11px] text-[#5F6368] dark:text-slate-400 mt-0.5">All-time failures</p>
+            </div>
+        </div>
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <!-- CARD 1: OasisTech BulkSMS (bulksms.oasistech.co.tz) -->
             <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 space-y-5">
@@ -1044,11 +1240,53 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
             </div>
         </div>
 
-        <!-- Platform-Wide SMS & WhatsApp Delivery Log -->
-        <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
-            <h3 class="text-sm font-semibold text-[#202124] dark:text-white mb-3">Platform-Wide SMS &amp; WhatsApp Delivery Log (Last <?= count($logs) ?>)</h3>
+        <!-- Platform-Wide SMS & WhatsApp Message History (Filterable + CSV Export) -->
+        <div id="sa-message-history" class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 space-y-4">
+            <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                <div>
+                    <h3 class="text-sm font-semibold text-[#202124] dark:text-white">Platform Message History (WhatsApp &amp; Bulk SMS)</h3>
+                    <p class="text-[11px] text-[#5F6368] dark:text-slate-400">Showing <?= count($logs) ?> matching message(s) across all client accounts.</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <?php foreach (['ALL' => 'All', 'SMS' => 'Bulk SMS', 'WHATSAPP' => 'WhatsApp'] as $chKey => $chLabel):
+                        $activeCh = $mhChannel === $chKey;
+                        $chHref = '/?tab=sa_gateways&' . http_build_query(['mh_channel' => $chKey, 'mh_status' => $mhStatus, 'mh_tenant' => $mhTenant, 'mh_q' => $mhSearch]) . '#sa-message-history';
+                    ?>
+                        <a href="<?= htmlspecialchars($chHref) ?>"
+                           class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition <?= $activeCh
+                               ? 'bg-[#1A73E8] border-[#1A73E8] text-white'
+                               : 'border-[#DADCE0] dark:border-[#2D333E] text-[#3C4043] dark:text-slate-300 hover:bg-[#F1F3F4] dark:hover:bg-white/5' ?>">
+                            <?= $chLabel ?>
+                        </a>
+                    <?php endforeach; ?>
+                    <a href="/superadmin/gateways/export-history?<?= htmlspecialchars($exportQuery) ?>"
+                       class="px-3 py-1.5 rounded-lg bg-[#061826] dark:bg-[#29B6F6] text-white dark:text-[#061826] text-xs font-bold hover:opacity-95 transition">
+                        Export CSV
+                    </a>
+                </div>
+            </div>
+
+            <form method="GET" action="/" class="flex flex-wrap items-center gap-2">
+                <input type="hidden" name="tab" value="sa_gateways">
+                <input type="hidden" name="mh_channel" value="<?= htmlspecialchars($mhChannel) ?>">
+                <select name="mh_tenant" onchange="this.form.submit()" class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs">
+                    <option value="0">All Client Accounts</option>
+                    <?php foreach ($tenantsList as $tn): ?>
+                        <option value="<?= (int) $tn['id'] ?>" <?= $mhTenant === (int) $tn['id'] ? 'selected' : '' ?>><?= htmlspecialchars((string) $tn['name']) ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <select name="mh_status" onchange="this.form.submit()" class="rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-1.5 text-xs">
+                    <option value="ALL" <?= $mhStatus === 'ALL' ? 'selected' : '' ?>>All Statuses</option>
+                    <option value="SENT" <?= $mhStatus === 'SENT' ? 'selected' : '' ?>>SENT Only</option>
+                    <option value="FAILED" <?= $mhStatus === 'FAILED' ? 'selected' : '' ?>>FAILED Only</option>
+                </select>
+                <input type="text" name="mh_q" value="<?= htmlspecialchars($mhSearch) ?>" placeholder="Search phone, sender ID, message, reference…"
+                       class="flex-1 min-w-[200px] rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-1.5 text-xs">
+                <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-[#1A73E8] text-white text-xs font-semibold">Filter</button>
+            </form>
+
             <?php if (empty($logs)): ?>
-                <p class="text-xs text-[#5F6368] dark:text-slate-400">No automated or test messages sent yet. Save your keys above and send a test message to verify live delivery.</p>
+                <p class="text-xs text-[#5F6368] dark:text-slate-400 py-4">No messages match this filter yet. Save your keys above and send a test message, or wait for client automated follow-ups.</p>
             <?php else: ?>
                 <div class="overflow-x-auto">
                     <table class="w-full text-left border-collapse text-xs">
@@ -1056,7 +1294,7 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
                             <tr class="border-b border-[#E8EAED] dark:border-[#2D333E] text-[11px] uppercase text-[#5F6368] dark:text-slate-400">
                                 <th class="py-2 px-2">Time (UTC)</th>
                                 <th class="py-2 px-2">Channel</th>
-                                <th class="py-2 px-2">Account</th>
+                                <th class="py-2 px-2">Account &amp; Sender</th>
                                 <th class="py-2 px-2">Recipient</th>
                                 <th class="py-2 px-2">Trigger &amp; Message</th>
                                 <th class="py-2 px-2">Status</th>
@@ -1066,22 +1304,28 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
                             <?php foreach ($logs as $lg):
                                 $isWa = strtoupper((string) ($lg['channel'] ?? 'SMS')) === 'WHATSAPP';
                             ?>
-                                <tr>
-                                    <td class="py-2 px-2 font-mono text-[11px] text-[#5F6368] whitespace-nowrap"><?= htmlspecialchars((string) $lg['created_at']) ?></td>
-                                    <td class="py-2 px-2 whitespace-nowrap">
+                                <tr class="hover:bg-[#F8F9FA] dark:hover:bg-white/[0.02] align-top">
+                                    <td class="py-2.5 px-2 font-mono text-[11px] text-[#5F6368] whitespace-nowrap">
+                                        <div><?= htmlspecialchars((string) $lg['created_at']) ?></div>
+                                        <div class="text-[10px] opacity-70"><?= htmlspecialchars(substr((string) ($lg['reference'] ?? ''), 0, 18)) ?></div>
+                                    </td>
+                                    <td class="py-2.5 px-2 whitespace-nowrap">
                                         <span class="px-2 py-0.5 rounded font-bold text-[10px] <?= $isWa ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-sky-500/15 text-[#0288D1] dark:text-[#38BDF8]' ?>">
-                                            <?= $isWa ? 'WHATSAPP' : 'SMS' ?>
+                                            <?= $isWa ? 'WHATSAPP' : 'BULK SMS' ?>
                                         </span>
                                     </td>
-                                    <td class="py-2 px-2 font-medium whitespace-nowrap"><?= htmlspecialchars((string) ($lg['tenant_name'] ?: 'Platform')) ?></td>
-                                    <td class="py-2 px-2 font-mono whitespace-nowrap"><?= htmlspecialchars((string) $lg['msisdn']) ?></td>
-                                    <td class="py-2 px-2 max-w-md">
-                                        <p class="truncate text-[#202124] dark:text-slate-200"><strong><?= htmlspecialchars((string) $lg['trigger_type']) ?>:</strong> <?= htmlspecialchars((string) $lg['message_text']) ?></p>
-                                        <?php if ($lg['status'] !== 'SENT' && !empty($lg['response_snippet'])): ?>
-                                            <p class="text-[10px] text-rose-500 font-mono truncate"><?= htmlspecialchars((string) $lg['response_snippet']) ?></p>
+                                    <td class="py-2.5 px-2 whitespace-nowrap">
+                                        <div class="font-semibold text-[#202124] dark:text-white"><?= htmlspecialchars((string) ($lg['tenant_name'] ?: 'Platform')) ?></div>
+                                        <div class="text-[10px] font-mono text-[#5F6368] dark:text-slate-400">Sender: <?= htmlspecialchars((string) ($lg['sender_id'] ?: 'Default')) ?></div>
+                                    </td>
+                                    <td class="py-2.5 px-2 font-mono whitespace-nowrap"><?= htmlspecialchars((string) $lg['msisdn']) ?></td>
+                                    <td class="py-2.5 px-2 max-w-md">
+                                        <p class="text-[#202124] dark:text-slate-200 break-words"><strong><?= htmlspecialchars((string) $lg['trigger_type']) ?>:</strong> <?= htmlspecialchars((string) $lg['message_text']) ?></p>
+                                        <?php if (!empty($lg['response_snippet'])): ?>
+                                            <p class="text-[10px] font-mono mt-0.5 truncate <?= $lg['status'] === 'SENT' ? 'text-slate-400' : 'text-rose-500' ?>"><?= htmlspecialchars((string) $lg['response_snippet']) ?></p>
                                         <?php endif; ?>
                                     </td>
-                                    <td class="py-2 px-2 whitespace-nowrap">
+                                    <td class="py-2.5 px-2 whitespace-nowrap">
                                         <span class="px-2 py-0.5 rounded font-bold text-[10px] <?= $lg['status'] === 'SENT' ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-rose-500/15 text-rose-600 dark:text-rose-400' ?>">
                                             <?= htmlspecialchars((string) $lg['status']) ?><?= !empty($lg['http_status']) ? (' · ' . (int) $lg['http_status']) : '' ?>
                                         </span>
@@ -1099,16 +1343,18 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
 
 /**
  * Render Client Workspace Automated Follow-Up Controls inside Leads & Dialer (`/?tab=leads#bulksms-tz`).
- * Never exposes Super Admin API keys!
+ * Each client independently toggles SMS & WhatsApp on/off and configures their own SMS Sender ID & WhatsApp sender/template details.
+ * Never exposes Super Admin master API keys!
  */
 function renderOasisBulkSmsSection(PDO $pdo, array $tenant, string $csrfToken): void
 {
     $tenantId = (int) ($tenant['id'] ?? 0);
     $cfg = oasisGetTenantFollowupSettings($pdo, $tenant);
-    $gw = oasisGetPlatformGatewayConfig($pdo);
+    $platformGw = oasisGetPlatformGatewayConfig($pdo);
 
-    $smsPlatformReady = $gw['bulksms']['enabled'] && trim($gw['bulksms']['api_key']) !== '';
-    $waPlatformReady = $gw['ghala']['enabled'] && trim($gw['ghala']['access_token']) !== '';
+    $smsPlatformReady = $platformGw['bulksms']['enabled'] && trim($platformGw['bulksms']['api_key']) !== '';
+    $hasClientWaToken = trim((string) ($cfg['whatsapp_access_token'] ?? '')) !== '';
+    $waPlatformReady = $hasClientWaToken || ($platformGw['ghala']['enabled'] && trim($platformGw['ghala']['access_token']) !== '');
     $smsOn = (int) ($cfg['is_enabled'] ?? 0) === 1;
     $waOn = (int) ($cfg['whatsapp_enabled'] ?? 0) === 1;
 
@@ -1120,44 +1366,45 @@ function renderOasisBulkSmsSection(PDO $pdo, array $tenant, string $csrfToken): 
         <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
             <div class="flex flex-wrap items-start justify-between gap-3 mb-5">
                 <div>
-                    <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Automated Follow-Ups (Oasis BulkSMS &amp; Ghala WhatsApp)</h3>
+                    <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Automated Follow-Up Notifications (Bulk SMS &amp; WhatsApp)</h3>
                     <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                        Stop manually redialing unanswered clients 4–5 times an hour — auto-queue them with a <strong><?= (int) $cfg['cooldown_hours'] ?>-hour dialer cooldown</strong> and automatically send a polite SMS and/or WhatsApp follow-up.
+                        Turn SMS and/or WhatsApp notifications ON or OFF for your workspace, enter your own <strong>SMS Sender ID</strong> and <strong>WhatsApp sender/template details</strong>, and enforce a <strong><?= (int) $cfg['cooldown_hours'] ?>-hour dialer cooldown</strong>.
                     </p>
                 </div>
                 <div class="flex flex-wrap items-center gap-2 text-[11px] font-bold">
                     <span class="px-2.5 py-1 rounded-full <?= $smsPlatformReady ? 'bg-sky-500/15 text-[#0288D1] dark:text-[#38BDF8]' : 'bg-slate-100 dark:bg-slate-800 text-slate-500' ?>">
-                        Oasis BulkSMS: <?= $smsPlatformReady ? 'Ready' : 'Admin Setup Pending' ?>
+                        Bulk SMS: <?= $smsPlatformReady ? ($smsOn ? 'ON' : 'OFF') : 'Admin Setup Pending' ?>
                     </span>
                     <span class="px-2.5 py-1 rounded-full <?= $waPlatformReady ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'bg-slate-100 dark:bg-slate-800 text-slate-500' ?>">
-                        Ghala WhatsApp: <?= $waPlatformReady ? 'Ready' : 'Admin Setup Pending' ?>
+                        WhatsApp: <?= $waPlatformReady ? ($waOn ? 'ON' : 'OFF') : 'Admin Setup Pending' ?>
                     </span>
                 </div>
             </div>
 
-            <form method="POST" action="/automation/sms/save" class="space-y-4">
+            <form method="POST" action="/automation/sms/save" class="space-y-5">
                 <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
 
+                <!-- Master Client Switches -->
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
-                        <input type="checkbox" name="auto_queue_leads" value="1" <?= (int) $cfg['auto_queue_leads'] === 1 ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
-                        <span class="text-xs">
-                            <strong class="block text-[#1A1D21] dark:text-white">Auto-Queue Leads</strong>
-                            <span class="text-[11px] text-slate-500">Queue unanswered calls w/ cooldown</span>
-                        </span>
-                    </label>
                     <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
                         <input type="checkbox" name="is_enabled" value="1" <?= $smsOn ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
                         <span class="text-xs">
-                            <strong class="block text-[#1A1D21] dark:text-white">Auto-Send SMS</strong>
-                            <span class="text-[11px] text-slate-500">Via OasisTech BulkSMS</span>
+                            <strong class="block text-[#1A1D21] dark:text-white">Bulk SMS Notifications</strong>
+                            <span class="text-[11px] text-slate-500">Switch SMS follow-ups ON/OFF</span>
                         </span>
                     </label>
                     <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
                         <input type="checkbox" name="whatsapp_enabled" value="1" <?= $waOn ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#25D366]">
                         <span class="text-xs">
-                            <strong class="block text-[#1A1D21] dark:text-white">Auto-Send WhatsApp</strong>
-                            <span class="text-[11px] text-slate-500">Via Ghala WhatsApp API</span>
+                            <strong class="block text-[#1A1D21] dark:text-white">WhatsApp Notifications</strong>
+                            <span class="text-[11px] text-slate-500">Switch WhatsApp ON/OFF</span>
+                        </span>
+                    </label>
+                    <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
+                        <input type="checkbox" name="auto_queue_leads" value="1" <?= (int) $cfg['auto_queue_leads'] === 1 ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
+                        <span class="text-xs">
+                            <strong class="block text-[#1A1D21] dark:text-white">Auto-Queue Leads</strong>
+                            <span class="text-[11px] text-slate-500">Queue unanswered calls w/ cooldown</span>
                         </span>
                     </label>
                     <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
@@ -1169,6 +1416,81 @@ function renderOasisBulkSmsSection(PDO $pdo, array $tenant, string $csrfToken): 
                     </label>
                 </div>
 
+                <!-- Two-Column Per-Client Channel Identity Setup -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <!-- Bulk SMS Sender ID & Message -->
+                    <div class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#1A2232]/70 p-4 space-y-3">
+                        <p class="text-xs font-extrabold uppercase tracking-wider text-[#0288D1] dark:text-[#38BDF8]">Bulk SMS Settings</p>
+                        <div>
+                            <label class="block text-xs font-bold mb-1">Your Approved SMS Sender ID</label>
+                            <input type="text" name="sender_id" maxlength="20" value="<?= htmlspecialchars((string) ($cfg['sender_id'] ?? '')) ?>"
+                                   placeholder="e.g. MYCOMPANY (blank = platform default)"
+                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs font-mono">
+                            <p class="text-[10px] text-slate-500 mt-1">3–20 characters approved on OasisTech BulkSMS. Leave blank to use the platform default Sender ID.</p>
+                        </div>
+                        <div>
+                            <div class="flex flex-wrap items-center justify-between gap-1 mb-1">
+                                <label class="text-xs font-bold">Follow-Up Message Text</label>
+                                <span class="text-[10px] text-slate-400"><code>{client_name}</code> <code>{company_name}</code> <code>{company_phone}</code></span>
+                            </div>
+                            <textarea name="outbound_template" rows="3" maxlength="480"
+                                      class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs"><?= htmlspecialchars((string) $cfg['outbound_template']) ?></textarea>
+                        </div>
+                    </div>
+
+                    <!-- Client WhatsApp Sender & Template Settings -->
+                    <div class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#1A2232]/70 p-4 space-y-3">
+                        <p class="text-xs font-extrabold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">WhatsApp (Ghala) Settings</p>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                                <label class="block text-xs font-bold mb-1">WhatsApp Phone Number ID</label>
+                                <input type="text" name="whatsapp_phone_number_id" value="<?= htmlspecialchars((string) ($cfg['whatsapp_phone_number_id'] ?? '')) ?>"
+                                       placeholder="Optional X-Phone-Number-Id"
+                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs font-mono">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold mb-1">Send Mode</label>
+                                <select name="whatsapp_message_mode" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-2.5 py-2 text-xs font-semibold">
+                                    <option value="template" <?= ($cfg['whatsapp_message_mode'] ?? 'template') === 'template' ? 'selected' : '' ?>>Approved Template</option>
+                                    <option value="text" <?= ($cfg['whatsapp_message_mode'] ?? '') === 'text' ? 'selected' : '' ?>>Text (24h window)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            <div class="sm:col-span-2">
+                                <label class="block text-xs font-bold mb-1">Approved Template Name</label>
+                                <input type="text" name="whatsapp_template_name" value="<?= htmlspecialchars((string) ($cfg['whatsapp_template_name'] ?? '')) ?>"
+                                       placeholder="e.g. call_attempt_notice (blank = platform default)"
+                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs font-mono">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold mb-1">Language</label>
+                                <input type="text" name="whatsapp_template_language" value="<?= htmlspecialchars((string) ($cfg['whatsapp_template_language'] ?? 'en_US')) ?>"
+                                       placeholder="en_US / sw"
+                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs font-mono">
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                                <label class="block text-xs font-bold mb-1">Template Variables (Optional)</label>
+                                <input type="text" name="whatsapp_template_params" value="<?= htmlspecialchars((string) ($cfg['whatsapp_template_params'] ?? '')) ?>"
+                                       placeholder="{client_name} or blank"
+                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs font-mono">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold mb-1">
+                                    Own Ghala Access Token (Optional)
+                                    <?php if ($hasClientWaToken): ?><span class="text-[10px] text-emerald-500 ml-1">Saved ✓</span><?php endif; ?>
+                                </label>
+                                <input type="password" name="whatsapp_access_token" value=""
+                                       placeholder="<?= $hasClientWaToken ? 'Leave blank to keep saved token' : 'Blank = use platform WhatsApp' ?>"
+                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs font-mono">
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Cooldown Controls & Save -->
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                         <label class="block text-xs font-bold mb-1">Leads &amp; Dialer Retry Cooldown (Hours)</label>
@@ -1182,22 +1504,13 @@ function renderOasisBulkSmsSection(PDO $pdo, array $tenant, string $csrfToken): 
                     </div>
                 </div>
 
-                <div>
-                    <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
-                        <label class="text-xs font-bold">Unanswered Outbound Message</label>
-                        <span class="text-[10px] text-slate-400">Variables: <code>{client_name}</code> <code>{company_name}</code> <code>{company_phone}</code> <code>{agent_name}</code></span>
-                    </div>
-                    <textarea name="outbound_template" rows="2" maxlength="480"
-                              class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs"><?= htmlspecialchars((string) $cfg['outbound_template']) ?></textarea>
-                </div>
-
                 <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
                     <label class="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
                         <input type="checkbox" name="trigger_missed_inbound" value="1" <?= (int) $cfg['trigger_missed_inbound'] === 1 ? 'checked' : '' ?> class="w-4 h-4 accent-[#0288D1]">
                         <span>Also auto-follow-up on missed incoming calls</span>
                     </label>
                     <button type="submit" class="px-5 py-2.5 rounded-xl bg-[#061826] dark:bg-[#29B6F6] text-white dark:text-[#061826] text-xs font-extrabold hover:opacity-95 transition">
-                        Save Follow-Up Settings
+                        Save Notification Settings
                     </button>
                 </div>
             </form>
@@ -1205,13 +1518,14 @@ function renderOasisBulkSmsSection(PDO $pdo, array $tenant, string $csrfToken): 
 
         <?php if (!empty($logs)): ?>
             <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                <h4 class="text-sm font-bold text-[#1A1D21] dark:text-white mb-3">Recent Automated SMS &amp; WhatsApp Follow-Ups (Last <?= count($logs) ?>)</h4>
+                <h4 class="text-sm font-bold text-[#1A1D21] dark:text-white mb-3">Your Workspace Notification History (Last <?= count($logs) ?>)</h4>
                 <div class="overflow-x-auto">
                     <table class="w-full text-left border-collapse text-xs">
                         <thead>
                             <tr class="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-400">
                                 <th class="py-2.5 px-2">Time (UTC)</th>
                                 <th class="py-2.5 px-2">Channel</th>
+                                <th class="py-2.5 px-2">Sender</th>
                                 <th class="py-2.5 px-2">Recipient</th>
                                 <th class="py-2.5 px-2">Message</th>
                                 <th class="py-2.5 px-2">Status</th>
@@ -1225,9 +1539,10 @@ function renderOasisBulkSmsSection(PDO $pdo, array $tenant, string $csrfToken): 
                                     <td class="py-2.5 px-2 font-mono text-[11px] text-slate-500 whitespace-nowrap"><?= htmlspecialchars((string) $sl['created_at']) ?></td>
                                     <td class="py-2.5 px-2 whitespace-nowrap">
                                         <span class="px-2 py-0.5 rounded font-bold text-[10px] <?= $isWa ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'bg-sky-500/15 text-[#0288D1] dark:text-[#38BDF8]' ?>">
-                                            <?= $isWa ? 'WHATSAPP' : 'SMS' ?>
+                                            <?= $isWa ? 'WHATSAPP' : 'BULK SMS' ?>
                                         </span>
                                     </td>
+                                    <td class="py-2.5 px-2 font-mono text-[11px] whitespace-nowrap"><?= htmlspecialchars((string) ($sl['sender_id'] ?: 'Default')) ?></td>
                                     <td class="py-2.5 px-2 font-mono font-semibold whitespace-nowrap"><?= htmlspecialchars((string) $sl['msisdn']) ?></td>
                                     <td class="py-2.5 px-2 max-w-md text-slate-600 dark:text-slate-300 truncate"><?= htmlspecialchars((string) $sl['message_text']) ?></td>
                                     <td class="py-2.5 px-2 whitespace-nowrap">

@@ -316,6 +316,13 @@ class PortalEngine
             CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_created ON sms_followup_logs(tenant_id, created_at DESC);
         ");
         $this->ensureColumn('sms_automation_settings', 'whatsapp_enabled', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('sms_automation_settings', 'sender_id', 'TEXT');
+        $this->ensureColumn('sms_automation_settings', 'whatsapp_access_token', 'TEXT');
+        $this->ensureColumn('sms_automation_settings', 'whatsapp_phone_number_id', 'TEXT');
+        $this->ensureColumn('sms_automation_settings', 'whatsapp_message_mode', "TEXT DEFAULT 'template'");
+        $this->ensureColumn('sms_automation_settings', 'whatsapp_template_name', 'TEXT');
+        $this->ensureColumn('sms_automation_settings', 'whatsapp_template_language', "TEXT DEFAULT 'en_US'");
+        $this->ensureColumn('sms_automation_settings', 'whatsapp_template_params', 'TEXT');
         $this->ensureColumn('sms_followup_logs', 'channel', "TEXT NOT NULL DEFAULT 'SMS'");
 
         // Dynamic Subscription Plans table (editable from Super Admin)
