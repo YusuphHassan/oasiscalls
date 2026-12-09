@@ -5,17 +5,19 @@ declare(strict_types=1);
 use CallsCloudStandalone\PortalEngine;
 
 /**
- * Bulk SMS TZ (bulksms.fasthub.co.tz / bulksms.tz) Automated Follow-Up Engine
- * - Triggers strictly server-side (100% Google Play compliant, zero Android SEND_SMS permission)
- * - Auto-queues unanswered outbound calls into Leads & Dialer with configurable cooldown (default 4h)
- * - Sends branded Bulk SMS TZ messages with strict per-number cooldown (default 24h) & audit logs
+ * Oasis Calls Platform Messaging & Automated Follow-Up Engine
+ * - SMS Gateway: OasisTech BulkSMS (https://bulksms.oasistech.co.tz/v1/sms & /v1/balance)
+ * - WhatsApp Gateway: Ghala Developer API v2 (https://v2.ghala.io/api/v2/messages & /api/v2/templates)
+ * - Master API keys are stored centrally in Super Admin (system_settings) — never exposed to client accounts.
+ * - 100% server-side (Google Play compliant; zero Android SEND_SMS permission required).
  */
 
-const OASIS_BULKSMS_TZ_DEFAULT_URL = 'https://bulksms.fasthub.co.tz/api/sms/send';
+const OASIS_BULKSMS_DEFAULT_BASE_URL = 'https://bulksms.oasistech.co.tz';
+const OASIS_GHALA_DEFAULT_BASE_URL = 'https://v2.ghala.io';
 
 /**
- * Format a Tanzanian / East African phone number to Bulk SMS TZ MSISDN format (digits only, no leading +).
- * Examples: "+255 659 699 101" -> "255659699101", "0712345678" -> "255712345678".
+ * Format phone number to international digits WITHOUT '+' (e.g. "255659699101").
+ * Required by Ghala API v2 (`to`).
  */
 function oasisFormatTzMsisdn(string $rawPhone): string
 {
@@ -38,16 +40,73 @@ function oasisFormatTzMsisdn(string $rawPhone): string
     return '';
 }
 
-function oasisGetBulkSmsSettings(PDO $pdo, array $tenant): array
+/**
+ * Format phone number to E.164 WITH leading '+' (e.g. "+255659699101").
+ * Recommended by OasisTech BulkSMS (`POST /v1/sms`).
+ */
+function oasisFormatE164Phone(string $rawPhone): string
+{
+    $msisdn = oasisFormatTzMsisdn($rawPhone);
+    return $msisdn !== '' ? ('+' . $msisdn) : '';
+}
+
+function oasisGetSystemSetting(PDO $pdo, string $key, string $default = ''): string
+{
+    try {
+        $stmt = $pdo->prepare("SELECT value FROM system_settings WHERE key = ? LIMIT 1");
+        $stmt->execute([$key]);
+        $val = $stmt->fetchColumn();
+        return ($val !== false && $val !== null) ? (string) $val : $default;
+    } catch (\Throwable $e) {
+        return $default;
+    }
+}
+
+function oasisSetSystemSetting(PDO $pdo, string $key, string $value): void
+{
+    $now = gmdate('Y-m-d H:i:s');
+    $pdo->prepare("
+        INSERT INTO system_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    ")->execute([$key, $value, $now]);
+}
+
+/**
+ * Load global Super Admin gateway credentials for OasisTech BulkSMS & Ghala WhatsApp API.
+ */
+function oasisGetPlatformGatewayConfig(PDO $pdo): array
+{
+    return [
+        'bulksms' => [
+            'enabled' => oasisGetSystemSetting($pdo, 'gateway_bulksms_enabled', '0') === '1',
+            'base_url' => rtrim(oasisGetSystemSetting($pdo, 'gateway_bulksms_base_url', OASIS_BULKSMS_DEFAULT_BASE_URL), '/'),
+            'api_key' => oasisGetSystemSetting($pdo, 'gateway_bulksms_api_key', ''),
+            'sender_id' => oasisGetSystemSetting($pdo, 'gateway_bulksms_sender_id', 'BULK SMS TZ'),
+        ],
+        'ghala' => [
+            'enabled' => oasisGetSystemSetting($pdo, 'gateway_ghala_enabled', '0') === '1',
+            'base_url' => rtrim(oasisGetSystemSetting($pdo, 'gateway_ghala_base_url', OASIS_GHALA_DEFAULT_BASE_URL), '/'),
+            'access_token' => oasisGetSystemSetting($pdo, 'gateway_ghala_access_token', ''),
+            'phone_number_id' => oasisGetSystemSetting($pdo, 'gateway_ghala_phone_number_id', ''),
+            'message_mode' => oasisGetSystemSetting($pdo, 'gateway_ghala_message_mode', 'template'), // 'template' | 'text'
+            'template_name' => oasisGetSystemSetting($pdo, 'gateway_ghala_template_name', ''),
+            'template_language' => oasisGetSystemSetting($pdo, 'gateway_ghala_template_language', 'en_US'),
+            'template_params' => oasisGetSystemSetting($pdo, 'gateway_ghala_template_params', '{client_name},{company_name},{company_phone}'),
+        ],
+    ];
+}
+
+/**
+ * Load per-tenant follow-up automation preferences (NO API keys stored here).
+ */
+function oasisGetTenantFollowupSettings(PDO $pdo, array $tenant): array
 {
     $tenantId = (int) ($tenant['id'] ?? 0);
     $defaults = [
         'tenant_id' => $tenantId,
         'is_enabled' => 0,
-        'api_url' => OASIS_BULKSMS_TZ_DEFAULT_URL,
-        'client_id' => '',
-        'client_secret' => '',
-        'sender_id' => '',
+        'whatsapp_enabled' => 0,
         'trigger_unanswered_outbound' => 1,
         'trigger_missed_inbound' => 0,
         'auto_queue_leads' => 1,
@@ -90,127 +149,256 @@ function oasisRenderSmsTemplate(string $template, array $vars): string
         '{time}' => date('H:i'),
     ]);
     $rendered = preg_replace('/\s{2,}/', ' ', trim($rendered)) ?: $rendered;
-    return mb_substr($rendered, 0, 480);
+    return mb_substr($rendered, 0, 1000);
 }
 
 /**
- * Send a single SMS via Bulk SMS TZ (FastHub API: POST /api/sms/send).
- * Uses SSRF validation so outbound URLs can never target localhost or private network IPs.
+ * Low-level safe HTTP JSON helper with SSRF protection.
  */
-function oasisSendBulkSmsTz(
-    string $apiUrl,
-    string $clientId,
-    string $clientSecret,
-    string $senderId,
-    string $msisdn,
-    string $text,
-    string $reference
-): array {
-    $url = trim($apiUrl) ?: OASIS_BULKSMS_TZ_DEFAULT_URL;
+function oasisHttpJsonRequest(string $method, string $url, array $headers, ?array $body = null, int $timeoutSec = 15): array
+{
+    $cleanUrl = trim($url);
     if (function_exists('oasisValidatePublicWebhookUrl')) {
-        $check = oasisValidatePublicWebhookUrl($url);
+        $check = oasisValidatePublicWebhookUrl($cleanUrl);
         if (empty($check['ok'])) {
-            return ['ok' => false, 'http_status' => 0, 'response' => '', 'error' => 'Blocked unsafe API URL: ' . ($check['error'] ?? 'Invalid URL')];
+            return ['ok' => false, 'http_status' => 0, 'response' => '', 'json' => null, 'error' => 'Blocked unsafe API URL: ' . ($check['error'] ?? 'Invalid URL')];
         }
     }
 
-    if ($clientId === '' || $clientSecret === '' || $senderId === '') {
-        return ['ok' => false, 'http_status' => 0, 'response' => '', 'error' => 'Bulk SMS TZ Client ID, Client Secret, and Sender ID are required.'];
-    }
-    if ($msisdn === '' || $text === '') {
-        return ['ok' => false, 'http_status' => 0, 'response' => '', 'error' => 'Valid MSISDN and message text are required.'];
-    }
-
-    $payload = [
-        'auth' => [
-            'clientId' => $clientId,
-            'clientSecret' => $clientSecret,
-        ],
-        'messages' => [
-            [
-                'text' => $text,
-                'msisdn' => $msisdn,
-                'source' => $senderId,
-                'reference' => $reference,
-            ],
-        ],
-    ];
-    $jsonBody = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    $jsonBody = ($body !== null) ? json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : null;
 
     if (function_exists('curl_init')) {
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
+        $ch = curl_init($cleanUrl);
+        $opts = [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => $jsonBody,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Accept: application/json',
-            ],
+            CURLOPT_CUSTOMREQUEST => strtoupper($method),
+            CURLOPT_HTTPHEADER => $headers,
             CURLOPT_CONNECTTIMEOUT => 6,
-            CURLOPT_TIMEOUT => 12,
+            CURLOPT_TIMEOUT => $timeoutSec,
             CURLOPT_SSL_VERIFYPEER => true,
-        ]);
+        ];
+        if ($jsonBody !== null) {
+            $opts[CURLOPT_POSTFIELDS] = $jsonBody;
+        }
+        curl_setopt_array($ch, $opts);
         $resp = curl_exec($ch);
         $err = curl_error($ch);
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
 
         if ($resp === false) {
-            return ['ok' => false, 'http_status' => $httpCode, 'response' => '', 'error' => $err ?: 'Network error connecting to Bulk SMS TZ'];
+            return ['ok' => false, 'http_status' => $httpCode, 'response' => '', 'json' => null, 'error' => $err ?: 'Network error'];
         }
+        $decoded = json_decode((string) $resp, true);
         $ok = ($httpCode >= 200 && $httpCode < 300);
         return [
             'ok' => $ok,
             'http_status' => $httpCode,
-            'response' => substr((string) $resp, 0, 500),
-            'error' => $ok ? null : ('HTTP ' . $httpCode . ': ' . substr((string) $resp, 0, 200)),
+            'response' => substr((string) $resp, 0, 600),
+            'json' => is_array($decoded) ? $decoded : null,
+            'error' => $ok ? null : ('HTTP ' . $httpCode . ': ' . substr((string) $resp, 0, 240)),
         ];
     }
 
-    // Stream fallback when curl extension is unavailable
     $ctx = stream_context_create([
         'http' => [
-            'method' => 'POST',
-            'header' => "Content-Type: application/json\r\nAccept: application/json\r\n",
-            'content' => $jsonBody,
-            'timeout' => 12,
+            'method' => strtoupper($method),
+            'header' => implode("\r\n", $headers) . "\r\n",
+            'content' => $jsonBody ?? '',
+            'timeout' => $timeoutSec,
             'ignore_errors' => true,
         ],
     ]);
-    $resp = @file_get_contents($url, false, $ctx);
+    $resp = @file_get_contents($cleanUrl, false, $ctx);
     $httpCode = 0;
     if (!empty($http_response_header[0]) && preg_match('/\s(\d{3})\s/', $http_response_header[0], $m)) {
         $httpCode = (int) $m[1];
     }
     if ($resp === false) {
-        return ['ok' => false, 'http_status' => $httpCode, 'response' => '', 'error' => 'Failed to reach Bulk SMS TZ endpoint'];
+        return ['ok' => false, 'http_status' => $httpCode, 'response' => '', 'json' => null, 'error' => 'Failed to reach API endpoint'];
     }
+    $decoded = json_decode((string) $resp, true);
     $ok = ($httpCode >= 200 && $httpCode < 300);
     return [
         'ok' => $ok,
         'http_status' => $httpCode,
-        'response' => substr((string) $resp, 0, 500),
-        'error' => $ok ? null : ('HTTP ' . $httpCode . ': ' . substr((string) $resp, 0, 200)),
+        'response' => substr((string) $resp, 0, 600),
+        'json' => is_array($decoded) ? $decoded : null,
+        'error' => $ok ? null : ('HTTP ' . $httpCode . ': ' . substr((string) $resp, 0, 240)),
     ];
+}
+
+/**
+ * Send an SMS via OasisTech BulkSMS (`POST https://bulksms.oasistech.co.tz/v1/sms`).
+ */
+function oasisSendOasisBulkSms(
+    string $baseUrl,
+    string $apiKey,
+    string $senderId,
+    string $toPhone,
+    string $message,
+    string $idempotencyKey
+): array {
+    $e164 = oasisFormatE164Phone($toPhone);
+    if ($apiKey === '' || $senderId === '') {
+        return ['ok' => false, 'http_status' => 0, 'response' => '', 'error' => 'OasisTech BulkSMS API Key and Sender ID are required.'];
+    }
+    if ($e164 === '' || trim($message) === '') {
+        return ['ok' => false, 'http_status' => 0, 'response' => '', 'error' => 'Valid phone number and SMS message are required.'];
+    }
+
+    $endpoint = rtrim($baseUrl ?: OASIS_BULKSMS_DEFAULT_BASE_URL, '/') . '/v1/sms';
+    return oasisHttpJsonRequest('POST', $endpoint, [
+        'Authorization: Bearer ' . $apiKey,
+        'Content-Type: application/json',
+        'Accept: application/json',
+        'Idempotency-Key: ' . substr(preg_replace('/\s+/', '-', $idempotencyKey) ?: $idempotencyKey, 0, 64),
+    ], [
+        'to' => $e164,
+        'sender' => $senderId,
+        'message' => $message,
+    ], 15);
+}
+
+/**
+ * Check OasisTech BulkSMS credit balance (`GET https://bulksms.oasistech.co.tz/v1/balance`).
+ */
+function oasisCheckOasisBulkSmsBalance(string $baseUrl, string $apiKey): array
+{
+    if ($apiKey === '') {
+        return ['ok' => false, 'http_status' => 0, 'credits' => null, 'error' => 'Save your OasisTech BulkSMS API Key first.'];
+    }
+    $endpoint = rtrim($baseUrl ?: OASIS_BULKSMS_DEFAULT_BASE_URL, '/') . '/v1/balance';
+    $res = oasisHttpJsonRequest('GET', $endpoint, [
+        'Authorization: Bearer ' . $apiKey,
+        'Accept: application/json',
+    ], null, 12);
+    $res['credits'] = is_array($res['json']) && isset($res['json']['credits']) ? $res['json']['credits'] : null;
+    return $res;
+}
+
+/**
+ * Send a WhatsApp message via Ghala Developer API v2 (`POST https://v2.ghala.io/api/v2/messages`).
+ * Supports both `template` (works outside 24h Meta window) and `text` (inside 24h window).
+ */
+function oasisSendGhalaWhatsApp(
+    array $ghalaCfg,
+    string $toPhone,
+    string $textMessage,
+    array $templateVars,
+    string $idempotencyKey
+): array {
+    $msisdn = oasisFormatTzMsisdn($toPhone); // Ghala requires digits WITHOUT '+'
+    $token = trim((string) ($ghalaCfg['access_token'] ?? ''));
+    if ($token === '') {
+        return ['ok' => false, 'http_status' => 0, 'response' => '', 'error' => 'Ghala WhatsApp Access Token is not configured in Super Admin.'];
+    }
+    if ($msisdn === '') {
+        return ['ok' => false, 'http_status' => 0, 'response' => '', 'error' => 'Valid international phone number is required.'];
+    }
+
+    $baseUrl = rtrim((string) ($ghalaCfg['base_url'] ?: OASIS_GHALA_DEFAULT_BASE_URL), '/');
+    $endpoint = $baseUrl . '/api/v2/messages';
+    $headers = [
+        'Authorization: Bearer ' . $token,
+        'Content-Type: application/json',
+        'Accept: application/json',
+        'Idempotency-Key: ' . substr(preg_replace('/\s+/', '-', $idempotencyKey) ?: $idempotencyKey, 0, 64),
+    ];
+    $phoneNumberId = trim((string) ($ghalaCfg['phone_number_id'] ?? ''));
+    if ($phoneNumberId !== '') {
+        $headers[] = 'X-Phone-Number-Id: ' . $phoneNumberId;
+    }
+
+    $mode = strtolower(trim((string) ($ghalaCfg['message_mode'] ?? 'template')));
+    $tplName = trim((string) ($ghalaCfg['template_name'] ?? ''));
+    $tplLang = trim((string) ($ghalaCfg['template_language'] ?? 'en_US')) ?: 'en_US';
+
+    if ($mode === 'template' && $tplName !== '') {
+        $payload = [
+            'to' => $msisdn,
+            'type' => 'template',
+            'template_name' => $tplName,
+            'template_language' => $tplLang,
+        ];
+        $paramSpec = trim((string) ($ghalaCfg['template_params'] ?? ''));
+        if ($paramSpec !== '') {
+            $params = [];
+            foreach (explode(',', $paramSpec) as $p) {
+                $pTrim = trim($p);
+                if ($pTrim === '') {
+                    continue;
+                }
+                $resolved = oasisRenderSmsTemplate($pTrim, $templateVars);
+                $params[] = ['type' => 'text', 'text' => $resolved];
+            }
+            if (!empty($params)) {
+                $payload['template_components'] = [
+                    ['type' => 'body', 'parameters' => $params],
+                ];
+            }
+        }
+    } else {
+        $payload = [
+            'to' => $msisdn,
+            'type' => 'text',
+            'text' => mb_substr($textMessage, 0, 4096),
+        ];
+    }
+
+    return oasisHttpJsonRequest('POST', $endpoint, $headers, $payload, 15);
+}
+
+/**
+ * Fetch approved sendable WhatsApp templates from Ghala (`GET https://v2.ghala.io/api/v2/templates?sendable=true&limit=25`).
+ */
+function oasisFetchGhalaTemplates(array $ghalaCfg): array
+{
+    $token = trim((string) ($ghalaCfg['access_token'] ?? ''));
+    if ($token === '') {
+        return ['ok' => false, 'templates' => [], 'error' => 'Save your Ghala WhatsApp Access Token first.'];
+    }
+    $baseUrl = rtrim((string) ($ghalaCfg['base_url'] ?: OASIS_GHALA_DEFAULT_BASE_URL), '/');
+    $endpoint = $baseUrl . '/api/v2/templates?sendable=true&limit=25';
+    $headers = [
+        'Authorization: Bearer ' . $token,
+        'Accept: application/json',
+    ];
+    $phoneNumberId = trim((string) ($ghalaCfg['phone_number_id'] ?? ''));
+    if ($phoneNumberId !== '') {
+        $headers[] = 'X-Phone-Number-Id: ' . $phoneNumberId;
+    }
+    $res = oasisHttpJsonRequest('GET', $endpoint, $headers, null, 12);
+    $list = [];
+    if (!empty($res['ok']) && is_array($res['json'])) {
+        $items = $res['json']['templates'] ?? $res['json']['data'] ?? (array_is_list($res['json']) ? $res['json'] : []);
+        if (is_array($items)) {
+            $list = $items;
+        }
+    }
+    $res['templates'] = $list;
+    return $res;
 }
 
 /**
  * Process automated follow-ups for newly synced recent calls:
  * 1) Auto-queue unanswered outbound calls into Leads & Dialer with configurable cooldown (default 4h)
- * 2) Trigger Bulk SMS TZ message when enabled, respecting strict per-client SMS cooldown (default 24h)
+ * 2) Trigger OasisTech BulkSMS and/or Ghala WhatsApp using Super Admin master credentials, with per-number cooldown
  */
 function oasisProcessCallAutoFollowUps(
     PDO $pdo,
     array $agent,
     array $newlyInsertedCalls,
-    ?callable $transport = null
+    ?callable $smsTransport = null,
+    ?callable $waTransport = null
 ): array {
     $summary = [
         'queued_leads' => 0,
         'sms_sent' => 0,
         'sms_failed' => 0,
-        'sms_skipped_cooldown' => 0,
+        'whatsapp_sent' => 0,
+        'whatsapp_failed' => 0,
+        'skipped_cooldown' => 0,
     ];
     if (empty($newlyInsertedCalls)) {
         return $summary;
@@ -229,37 +417,43 @@ function oasisProcessCallAutoFollowUps(
         return $summary;
     }
 
-    $cfg = oasisGetBulkSmsSettings($pdo, $tenant);
-    $autoQueue = (int) ($cfg['auto_queue_leads'] ?? 1) === 1;
-    $smsEnabled = (int) ($cfg['is_enabled'] ?? 0) === 1
-        && trim((string) ($cfg['client_id'] ?? '')) !== ''
-        && trim((string) ($cfg['client_secret'] ?? '')) !== ''
-        && trim((string) ($cfg['sender_id'] ?? '')) !== '';
-    $trigOutbound = (int) ($cfg['trigger_unanswered_outbound'] ?? 1) === 1;
-    $trigInbound = (int) ($cfg['trigger_missed_inbound'] ?? 0) === 1;
+    $tenantCfg = oasisGetTenantFollowupSettings($pdo, $tenant);
+    $gw = oasisGetPlatformGatewayConfig($pdo);
 
-    if (!$autoQueue && !$smsEnabled) {
+    $autoQueue = (int) ($tenantCfg['auto_queue_leads'] ?? 1) === 1;
+    $smsActive = (int) ($tenantCfg['is_enabled'] ?? 0) === 1
+        && $gw['bulksms']['enabled']
+        && trim($gw['bulksms']['api_key']) !== ''
+        && trim($gw['bulksms']['sender_id']) !== '';
+    $waActive = (int) ($tenantCfg['whatsapp_enabled'] ?? 0) === 1
+        && $gw['ghala']['enabled']
+        && trim($gw['ghala']['access_token']) !== '';
+
+    $trigOutbound = (int) ($tenantCfg['trigger_unanswered_outbound'] ?? 1) === 1;
+    $trigInbound = (int) ($tenantCfg['trigger_missed_inbound'] ?? 0) === 1;
+
+    if (!$autoQueue && !$smsActive && !$waActive) {
         return $summary;
     }
 
-    $leadCooldownHrs = max(1, min(48, (int) ($cfg['cooldown_hours'] ?? 4)));
-    $smsCooldownHrs = max(1, min(168, (int) ($cfg['sms_cooldown_hours'] ?? 24)));
+    $leadCooldownHrs = max(1, min(48, (int) ($tenantCfg['cooldown_hours'] ?? 4)));
+    $msgCooldownHrs = max(1, min(168, (int) ($tenantCfg['sms_cooldown_hours'] ?? 24)));
     $nowTs = time();
     $nowIso = gmdate('Y-m-d H:i:s', $nowTs);
-    $recentCutoffMs = ($nowTs - 7200) * 1000; // Only trigger on fresh calls from the last 2 hours (never historical imports!)
+    $recentCutoffMs = ($nowTs - 7200) * 1000; // Only trigger on recent calls (<2h), never historical imports
     $nextFollowupMs = ($nowTs + ($leadCooldownHrs * 3600)) * 1000;
-    $smsCooldownCutoffIso = gmdate('Y-m-d H:i:s', $nowTs - ($smsCooldownHrs * 3600));
+    $cooldownCutoffIso = gmdate('Y-m-d H:i:s', $nowTs - ($msgCooldownHrs * 3600));
 
     $companyPhone = trim((string) ($tenant['business_phone'] ?? '')) ?: trim((string) ($agent['phone_number'] ?? '')) ?: 'our office';
-    $smsSentThisBatch = 0;
+    $dispatchesThisBatch = 0;
 
     foreach ($newlyInsertedCalls as $call) {
         $callTs = (int) ($call['call_timestamp'] ?? 0);
         if ($callTs > 0 && $callTs < 100000000000) {
-            $callTs *= 1000; // normalize seconds -> ms if needed
+            $callTs *= 1000;
         }
         if ($callTs < $recentCutoffMs) {
-            continue; // Skip historical/backfilled calls
+            continue;
         }
 
         $callType = strtoupper((string) ($call['call_type'] ?? ''));
@@ -306,8 +500,7 @@ function oasisProcessCallAutoFollowUps(
                 }
                 if ($existingNext <= ($nowTs * 1000)) {
                     $pdo->prepare("
-                        UPDATE leads
-                        SET stage = 'FOLLOW_UP', next_followup_at = ?, updated_at = ?
+                        UPDATE leads SET stage = 'FOLLOW_UP', next_followup_at = ?, updated_at = ?
                         WHERE id = ? AND tenant_id = ?
                     ")->execute([$nextFollowupMs, $nowIso, (int) $existingLead['id'], $tenantId]);
                     $summary['queued_leads']++;
@@ -315,12 +508,8 @@ function oasisProcessCallAutoFollowUps(
             }
         }
 
-        // 2. Automated Bulk SMS TZ Follow-Up (strictly capped + per-client cooldown)
-        $shouldSendSms = $smsEnabled && (
-            ($isUnansweredOutbound && $trigOutbound) ||
-            ($isMissedInbound && $trigInbound)
-        );
-        if (!$shouldSendSms || $smsSentThisBatch >= 10) {
+        $matchesTrigger = ($isUnansweredOutbound && $trigOutbound) || ($isMissedInbound && $trigInbound);
+        if (!$matchesTrigger || $dispatchesThisBatch >= 10) {
             continue;
         }
 
@@ -329,409 +518,721 @@ function oasisProcessCallAutoFollowUps(
             continue;
         }
 
-        // Cooldown guard: do not SMS the same number again within sms_cooldown_hours
-        $cdStmt = $pdo->prepare("
-            SELECT 1 FROM sms_followup_logs
-            WHERE tenant_id = ? AND msisdn = ? AND status = 'SENT' AND created_at >= ?
-            LIMIT 1
-        ");
-        $cdStmt->execute([$tenantId, $msisdn, $smsCooldownCutoffIso]);
-        if ($cdStmt->fetchColumn()) {
-            $summary['sms_skipped_cooldown']++;
-            continue;
-        }
-
         $triggerType = $isUnansweredOutbound ? 'UNANSWERED_OUTBOUND' : 'MISSED_INBOUND';
-        $tpl = $isUnansweredOutbound ? (string) $cfg['outbound_template'] : (string) $cfg['inbound_template'];
-        $msgText = oasisRenderSmsTemplate($tpl, [
+        $tpl = $isUnansweredOutbound ? (string) $tenantCfg['outbound_template'] : (string) $tenantCfg['inbound_template'];
+        $vars = [
             'client_name' => $contactName,
             'company_name' => (string) $tenant['name'],
             'company_phone' => $companyPhone,
             'agent_name' => (string) ($agent['name'] ?? 'Our Team'),
-        ]);
-        $reference = 'oas_' . bin2hex(random_bytes(12)); // 28 chars (>= 20 chars required by Bulk SMS TZ)
+        ];
+        $msgText = oasisRenderSmsTemplate($tpl, $vars);
 
-        $res = $transport
-            ? $transport((string) $cfg['api_url'], (string) $cfg['client_id'], (string) $cfg['client_secret'], (string) $cfg['sender_id'], $msisdn, $msgText, $reference)
-            : oasisSendBulkSmsTz((string) $cfg['api_url'], (string) $cfg['client_id'], (string) $cfg['client_secret'], (string) $cfg['sender_id'], $msisdn, $msgText, $reference);
-
-        $status = !empty($res['ok']) ? 'SENT' : 'FAILED';
-        $pdo->prepare("
-            INSERT INTO sms_followup_logs (
-                tenant_id, agent_id, call_log_id, client_phone, msisdn, trigger_type,
-                message_text, sender_id, reference, status, http_status, response_snippet, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ")->execute([
-            $tenantId,
-            $agentId ?: null,
-            (int) ($call['call_log_id'] ?? 0) ?: null,
-            $clientPhone,
-            $msisdn,
-            $triggerType,
-            $msgText,
-            (string) $cfg['sender_id'],
-            $reference,
-            $status,
-            (int) ($res['http_status'] ?? 0),
-            substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400),
-            $nowIso,
-        ]);
-
-        if (function_exists('oasisDebugLog')) {
-            oasisDebugLog(
-                $pdo,
-                $status === 'SENT' ? 'API' : 'ERROR',
-                'bulksms_tz',
-                $status === 'SENT'
-                    ? "Bulk SMS TZ follow-up sent to {$msisdn} ({$triggerType})"
-                    : "Bulk SMS TZ follow-up failed for {$msisdn}: " . ($res['error'] ?? 'Unknown error'),
-                ['msisdn' => $msisdn, 'trigger' => $triggerType, 'http_status' => $res['http_status'] ?? 0, 'reference' => $reference],
-                $tenantId
-            );
+        // 2. Dispatch via OasisTech BulkSMS
+        if ($smsActive) {
+            $cdStmt = $pdo->prepare("
+                SELECT 1 FROM sms_followup_logs
+                WHERE tenant_id = ? AND msisdn = ? AND channel = 'SMS' AND status = 'SENT' AND created_at >= ?
+                LIMIT 1
+            ");
+            $cdStmt->execute([$tenantId, $msisdn, $cooldownCutoffIso]);
+            if ($cdStmt->fetchColumn()) {
+                $summary['skipped_cooldown']++;
+            } else {
+                $ref = 'oas-sms-' . bin2hex(random_bytes(10));
+                $res = $smsTransport
+                    ? $smsTransport($gw['bulksms']['base_url'], $gw['bulksms']['api_key'], $gw['bulksms']['sender_id'], $clientPhone, $msgText, $ref)
+                    : oasisSendOasisBulkSms($gw['bulksms']['base_url'], $gw['bulksms']['api_key'], $gw['bulksms']['sender_id'], $clientPhone, $msgText, $ref);
+                $status = !empty($res['ok']) ? 'SENT' : 'FAILED';
+                $pdo->prepare("
+                    INSERT INTO sms_followup_logs (
+                        tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
+                        message_text, sender_id, reference, status, http_status, response_snippet, created_at
+                    ) VALUES (?, ?, ?, 'SMS', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ")->execute([
+                    $tenantId, $agentId ?: null, (int) ($call['call_log_id'] ?? 0) ?: null,
+                    $clientPhone, $msisdn, $triggerType, $msgText, $gw['bulksms']['sender_id'], $ref,
+                    $status, (int) ($res['http_status'] ?? 0),
+                    substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $nowIso,
+                ]);
+                if (function_exists('oasisDebugLog')) {
+                    oasisDebugLog($pdo, $status === 'SENT' ? 'API' : 'ERROR', 'oasis_bulksms', "Oasis BulkSMS {$status} to +{$msisdn} ({$triggerType})", ['http_status' => $res['http_status'] ?? 0, 'ref' => $ref], $tenantId);
+                }
+                if ($status === 'SENT') {
+                    $summary['sms_sent']++;
+                } else {
+                    $summary['sms_failed']++;
+                }
+                $dispatchesThisBatch++;
+            }
         }
 
-        if ($status === 'SENT') {
-            $summary['sms_sent']++;
-        } else {
-            $summary['sms_failed']++;
+        // 3. Dispatch via Ghala WhatsApp API
+        if ($waActive && $dispatchesThisBatch < 10) {
+            $cdWa = $pdo->prepare("
+                SELECT 1 FROM sms_followup_logs
+                WHERE tenant_id = ? AND msisdn = ? AND channel = 'WHATSAPP' AND status = 'SENT' AND created_at >= ?
+                LIMIT 1
+            ");
+            $cdWa->execute([$tenantId, $msisdn, $cooldownCutoffIso]);
+            if ($cdWa->fetchColumn()) {
+                $summary['skipped_cooldown']++;
+            } else {
+                $ref = 'oas-wa-' . bin2hex(random_bytes(10));
+                $res = $waTransport
+                    ? $waTransport($gw['ghala'], $clientPhone, $msgText, $vars, $ref)
+                    : oasisSendGhalaWhatsApp($gw['ghala'], $clientPhone, $msgText, $vars, $ref);
+                $status = !empty($res['ok']) ? 'SENT' : 'FAILED';
+                $label = ($gw['ghala']['message_mode'] === 'template' && $gw['ghala']['template_name'] !== '')
+                    ? ('[Template: ' . $gw['ghala']['template_name'] . '] ' . $msgText)
+                    : $msgText;
+                $pdo->prepare("
+                    INSERT INTO sms_followup_logs (
+                        tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
+                        message_text, sender_id, reference, status, http_status, response_snippet, created_at
+                    ) VALUES (?, ?, ?, 'WHATSAPP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ")->execute([
+                    $tenantId, $agentId ?: null, (int) ($call['call_log_id'] ?? 0) ?: null,
+                    $clientPhone, $msisdn, $triggerType, mb_substr($label, 0, 500), 'Ghala WA', $ref,
+                    $status, (int) ($res['http_status'] ?? 0),
+                    substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $nowIso,
+                ]);
+                if (function_exists('oasisDebugLog')) {
+                    oasisDebugLog($pdo, $status === 'SENT' ? 'API' : 'ERROR', 'ghala_whatsapp', "Ghala WhatsApp {$status} to {$msisdn} ({$triggerType})", ['http_status' => $res['http_status'] ?? 0, 'ref' => $ref], $tenantId);
+                }
+                if ($status === 'SENT') {
+                    $summary['whatsapp_sent']++;
+                } else {
+                    $summary['whatsapp_failed']++;
+                }
+                $dispatchesThisBatch++;
+            }
         }
-        $smsSentThisBatch++;
     }
 
     return $summary;
 }
 
 /**
- * Handle web portal POST actions for Bulk SMS TZ settings & test send.
+ * Super Admin POST actions for OasisTech BulkSMS & Ghala WhatsApp master credentials + live testing.
  */
-function handleOasisBulkSmsActions(PortalEngine $engine, array $tenant, int $tenantId, string $method, string $uri): void
+function handleOasisSuperAdminGatewayActions(PortalEngine $engine, array $currentUser, string $method, string $uri): void
 {
-    if ($method !== 'POST' || !str_starts_with($uri, '/automation/sms/')) {
+    if ($method !== 'POST' || !str_starts_with($uri, '/superadmin/gateways/')) {
         return;
     }
 
     $pdo = $engine->pdo;
     $now = gmdate('Y-m-d H:i:s');
-    $existing = oasisGetBulkSmsSettings($pdo, $tenant);
+    $gw = oasisGetPlatformGatewayConfig($pdo);
 
-    if ($uri === '/automation/sms/save') {
-        $isEnabled = !empty($_POST['is_enabled']) ? 1 : 0;
-        $apiUrl = trim((string) ($_POST['api_url'] ?? '')) ?: OASIS_BULKSMS_TZ_DEFAULT_URL;
-        $clientId = trim((string) ($_POST['client_id'] ?? ''));
-        $newSecret = trim((string) ($_POST['client_secret'] ?? ''));
-        $clientSecret = $newSecret !== '' ? $newSecret : (string) ($existing['client_secret'] ?? '');
-        $senderId = substr(trim((string) ($_POST['sender_id'] ?? '')), 0, 20);
-        $trigOut = !empty($_POST['trigger_unanswered_outbound']) ? 1 : 0;
-        $trigIn = !empty($_POST['trigger_missed_inbound']) ? 1 : 0;
-        $autoQueue = !empty($_POST['auto_queue_leads']) ? 1 : 0;
-        $cooldownHrs = max(1, min(48, (int) ($_POST['cooldown_hours'] ?? 4)));
-        $smsCooldownHrs = max(1, min(168, (int) ($_POST['sms_cooldown_hours'] ?? 24)));
-        $outTpl = trim((string) ($_POST['outbound_template'] ?? '')) ?: (string) $existing['outbound_template'];
-        $inTpl = trim((string) ($_POST['inbound_template'] ?? '')) ?: (string) $existing['inbound_template'];
+    if ($uri === '/superadmin/gateways/save-bulksms') {
+        $enabled = !empty($_POST['enabled']) ? '1' : '0';
+        $baseUrl = rtrim(trim((string) ($_POST['base_url'] ?? '')) ?: OASIS_BULKSMS_DEFAULT_BASE_URL, '/');
+        $newKey = trim((string) ($_POST['api_key'] ?? ''));
+        $apiKey = $newKey !== '' ? $newKey : $gw['bulksms']['api_key'];
+        $senderId = substr(trim((string) ($_POST['sender_id'] ?? '')) ?: 'BULK SMS TZ', 0, 20);
 
         if (function_exists('oasisValidatePublicWebhookUrl')) {
-            $check = oasisValidatePublicWebhookUrl($apiUrl);
-            if (empty($check['ok'])) {
-                $_SESSION['flash_error'] = 'Invalid Bulk SMS TZ API URL: ' . ($check['error'] ?? 'Blocked for security');
-                header('Location: /?tab=leads#bulksms-tz');
+            $chk = oasisValidatePublicWebhookUrl($baseUrl . '/v1/sms');
+            if (empty($chk['ok'])) {
+                $_SESSION['flash_error'] = 'Invalid OasisTech BulkSMS URL: ' . ($chk['error'] ?? 'Blocked for security');
+                header('Location: /?tab=sa_gateways');
                 exit;
             }
         }
-
-        if ($isEnabled === 1 && ($clientId === '' || $clientSecret === '' || $senderId === '')) {
-            $_SESSION['flash_error'] = 'Please enter your Bulk SMS TZ Client ID, Client Secret, and approved Sender ID before enabling automated SMS.';
-            header('Location: /?tab=leads#bulksms-tz');
+        if ($enabled === '1' && ($apiKey === '' || $senderId === '')) {
+            $_SESSION['flash_error'] = 'Enter your OasisTech BulkSMS API Key and approved Sender ID before enabling.';
+            header('Location: /?tab=sa_gateways');
             exit;
         }
 
-        $pdo->prepare("
-            INSERT INTO sms_automation_settings (
-                tenant_id, is_enabled, api_url, client_id, client_secret, sender_id,
-                trigger_unanswered_outbound, trigger_missed_inbound, auto_queue_leads,
-                cooldown_hours, sms_cooldown_hours, outbound_template, inbound_template, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(tenant_id) DO UPDATE SET
-                is_enabled = excluded.is_enabled,
-                api_url = excluded.api_url,
-                client_id = excluded.client_id,
-                client_secret = excluded.client_secret,
-                sender_id = excluded.sender_id,
-                trigger_unanswered_outbound = excluded.trigger_unanswered_outbound,
-                trigger_missed_inbound = excluded.trigger_missed_inbound,
-                auto_queue_leads = excluded.auto_queue_leads,
-                cooldown_hours = excluded.cooldown_hours,
-                sms_cooldown_hours = excluded.sms_cooldown_hours,
-                outbound_template = excluded.outbound_template,
-                inbound_template = excluded.inbound_template,
-                updated_at = excluded.updated_at
-        ")->execute([
-            $tenantId, $isEnabled, $apiUrl, $clientId, $clientSecret, $senderId,
-            $trigOut, $trigIn, $autoQueue, $cooldownHrs, $smsCooldownHrs, $outTpl, $inTpl, $now,
-        ]);
-
-        $_SESSION['flash_status'] = $isEnabled === 1
-            ? "Bulk SMS TZ automated follow-ups enabled (Sender ID: {$senderId}, {$cooldownHrs}h dialer cooldown, {$smsCooldownHrs}h SMS cooldown)."
-            : 'Saved Bulk SMS TZ & follow-up settings (Auto-SMS currently paused).';
-        header('Location: /?tab=leads#bulksms-tz');
+        oasisSetSystemSetting($pdo, 'gateway_bulksms_enabled', $enabled);
+        oasisSetSystemSetting($pdo, 'gateway_bulksms_base_url', $baseUrl);
+        oasisSetSystemSetting($pdo, 'gateway_bulksms_api_key', $apiKey);
+        oasisSetSystemSetting($pdo, 'gateway_bulksms_sender_id', $senderId);
+        $_SESSION['flash_status'] = $enabled === '1'
+            ? "Saved & enabled OasisTech BulkSMS ({$baseUrl}, Sender ID: {$senderId})."
+            : 'Saved OasisTech BulkSMS configuration (currently disabled).';
+        header('Location: /?tab=sa_gateways');
         exit;
     }
 
-    if ($uri === '/automation/sms/test') {
+    if ($uri === '/superadmin/gateways/check-bulksms-balance') {
+        $res = oasisCheckOasisBulkSmsBalance($gw['bulksms']['base_url'], $gw['bulksms']['api_key']);
+        if (!empty($res['ok'])) {
+            $credits = $res['credits'] !== null ? number_format((float) $res['credits']) : ($res['response'] ?: 'OK');
+            $_SESSION['flash_status'] = "OasisTech BulkSMS connected! Current credit balance: {$credits}.";
+        } else {
+            $_SESSION['flash_error'] = 'OasisTech BulkSMS balance check failed: ' . ($res['error'] ?: 'Check API key');
+        }
+        header('Location: /?tab=sa_gateways');
+        exit;
+    }
+
+    if ($uri === '/superadmin/gateways/test-bulksms') {
         $testPhone = trim((string) ($_POST['test_phone'] ?? ''));
+        $msg = trim((string) ($_POST['test_message'] ?? '')) ?: 'Habari! Test SMS from Oasis Calls via bulksms.oasistech.co.tz.';
         $msisdn = oasisFormatTzMsisdn($testPhone);
         if ($msisdn === '') {
-            $_SESSION['flash_error'] = 'Enter a valid Tanzanian phone number (e.g. +255 659 699 101 or 0712 345 678).';
-            header('Location: /?tab=leads#bulksms-tz');
+            $_SESSION['flash_error'] = 'Enter a valid Tanzanian phone number (e.g. +255 659 699 101).';
+            header('Location: /?tab=sa_gateways');
             exit;
         }
-        if (trim((string) $existing['client_id']) === '' || trim((string) $existing['client_secret']) === '' || trim((string) $existing['sender_id']) === '') {
-            $_SESSION['flash_error'] = 'Save your Bulk SMS TZ Client ID, Client Secret, and Sender ID first before sending a test SMS.';
-            header('Location: /?tab=leads#bulksms-tz');
-            exit;
-        }
-
-        $companyPhone = trim((string) ($tenant['business_phone'] ?? '')) ?: '+255 659 699 101';
-        $customMsg = trim((string) ($_POST['test_message'] ?? ''));
-        $msgText = $customMsg !== '' ? mb_substr($customMsg, 0, 480) : oasisRenderSmsTemplate((string) $existing['outbound_template'], [
-            'client_name' => 'Test Client',
-            'company_name' => (string) $tenant['name'],
-            'company_phone' => $companyPhone,
-            'agent_name' => 'Sales Team',
-        ]);
-        $reference = 'oas_' . bin2hex(random_bytes(12));
-        $res = oasisSendBulkSmsTz(
-            (string) $existing['api_url'],
-            (string) $existing['client_id'],
-            (string) $existing['client_secret'],
-            (string) $existing['sender_id'],
-            $msisdn,
-            $msgText,
-            $reference
-        );
+        $ref = 'oas-test-sms-' . bin2hex(random_bytes(8));
+        $res = oasisSendOasisBulkSms($gw['bulksms']['base_url'], $gw['bulksms']['api_key'], $gw['bulksms']['sender_id'], $testPhone, $msg, $ref);
         $status = !empty($res['ok']) ? 'SENT' : 'FAILED';
         $pdo->prepare("
             INSERT INTO sms_followup_logs (
-                tenant_id, agent_id, call_log_id, client_phone, msisdn, trigger_type,
+                tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
                 message_text, sender_id, reference, status, http_status, response_snippet, created_at
-            ) VALUES (?, NULL, NULL, ?, ?, 'MANUAL_TEST', ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, NULL, NULL, 'SMS', ?, ?, 'SUPERADMIN_TEST', ?, ?, ?, ?, ?, ?, ?)
         ")->execute([
-            $tenantId,
-            $testPhone,
-            $msisdn,
-            $msgText,
-            (string) $existing['sender_id'],
-            $reference,
-            $status,
-            (int) ($res['http_status'] ?? 0),
-            substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400),
-            $now,
+            (int) $currentUser['tenant_id'], $testPhone, $msisdn, $msg, $gw['bulksms']['sender_id'], $ref,
+            $status, (int) ($res['http_status'] ?? 0), substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $now,
         ]);
-
         if ($status === 'SENT') {
-            $_SESSION['flash_status'] = "Test SMS accepted by Bulk SMS TZ for {$msisdn} (HTTP {$res['http_status']}).";
+            $_SESSION['flash_status'] = "Test SMS sent to +{$msisdn} via OasisTech BulkSMS (HTTP {$res['http_status']}).";
         } else {
-            $_SESSION['flash_error'] = 'Bulk SMS TZ test failed: ' . ($res['error'] ?: 'Check Client ID, Client Secret, and approved Sender ID.');
+            $_SESSION['flash_error'] = 'OasisTech BulkSMS test failed: ' . ($res['error'] ?: 'Check API key & Sender ID');
         }
-        header('Location: /?tab=leads#bulksms-tz');
+        header('Location: /?tab=sa_gateways');
+        exit;
+    }
+
+    if ($uri === '/superadmin/gateways/save-ghala') {
+        $enabled = !empty($_POST['enabled']) ? '1' : '0';
+        $baseUrl = rtrim(trim((string) ($_POST['base_url'] ?? '')) ?: OASIS_GHALA_DEFAULT_BASE_URL, '/');
+        $newTok = trim((string) ($_POST['access_token'] ?? ''));
+        $token = $newTok !== '' ? $newTok : $gw['ghala']['access_token'];
+        $phoneNumId = trim((string) ($_POST['phone_number_id'] ?? ''));
+        $mode = in_array(strtolower(trim((string) ($_POST['message_mode'] ?? 'template'))), ['template', 'text'], true)
+            ? strtolower(trim((string) $_POST['message_mode']))
+            : 'template';
+        $tplName = trim((string) ($_POST['template_name'] ?? ''));
+        $tplLang = trim((string) ($_POST['template_language'] ?? 'en_US')) ?: 'en_US';
+        $tplParams = trim((string) ($_POST['template_params'] ?? ''));
+
+        if (function_exists('oasisValidatePublicWebhookUrl')) {
+            $chk = oasisValidatePublicWebhookUrl($baseUrl . '/api/v2/messages');
+            if (empty($chk['ok'])) {
+                $_SESSION['flash_error'] = 'Invalid Ghala API Base URL: ' . ($chk['error'] ?? 'Blocked for security');
+                header('Location: /?tab=sa_gateways');
+                exit;
+            }
+        }
+        if ($enabled === '1' && $token === '') {
+            $_SESSION['flash_error'] = 'Enter your Ghala WhatsApp Access Token before enabling.';
+            header('Location: /?tab=sa_gateways');
+            exit;
+        }
+
+        oasisSetSystemSetting($pdo, 'gateway_ghala_enabled', $enabled);
+        oasisSetSystemSetting($pdo, 'gateway_ghala_base_url', $baseUrl);
+        oasisSetSystemSetting($pdo, 'gateway_ghala_access_token', $token);
+        oasisSetSystemSetting($pdo, 'gateway_ghala_phone_number_id', $phoneNumId);
+        oasisSetSystemSetting($pdo, 'gateway_ghala_message_mode', $mode);
+        oasisSetSystemSetting($pdo, 'gateway_ghala_template_name', $tplName);
+        oasisSetSystemSetting($pdo, 'gateway_ghala_template_language', $tplLang);
+        oasisSetSystemSetting($pdo, 'gateway_ghala_template_params', $tplParams);
+
+        $_SESSION['flash_status'] = $enabled === '1'
+            ? 'Saved & enabled Ghala WhatsApp API (' . strtoupper($mode) . ' mode).'
+            : 'Saved Ghala WhatsApp API configuration (currently disabled).';
+        header('Location: /?tab=sa_gateways');
+        exit;
+    }
+
+    if ($uri === '/superadmin/gateways/fetch-ghala-templates') {
+        $res = oasisFetchGhalaTemplates($gw['ghala']);
+        if (!empty($res['ok'])) {
+            $_SESSION['sa_ghala_templates'] = array_slice($res['templates'], 0, 25);
+            $_SESSION['flash_status'] = 'Fetched ' . count($res['templates']) . ' approved sendable template(s) from Ghala.';
+        } else {
+            $_SESSION['flash_error'] = 'Could not fetch Ghala templates: ' . ($res['error'] ?: 'Check Access Token & plan');
+        }
+        header('Location: /?tab=sa_gateways');
+        exit;
+    }
+
+    if ($uri === '/superadmin/gateways/test-ghala') {
+        $testPhone = trim((string) ($_POST['test_phone'] ?? ''));
+        $msg = trim((string) ($_POST['test_message'] ?? '')) ?: 'Habari! Test WhatsApp message from Oasis Calls via Ghala API v2.';
+        $msisdn = oasisFormatTzMsisdn($testPhone);
+        if ($msisdn === '') {
+            $_SESSION['flash_error'] = 'Enter a valid WhatsApp phone number (e.g. +255 659 699 101).';
+            header('Location: /?tab=sa_gateways');
+            exit;
+        }
+        $ref = 'oas-test-wa-' . bin2hex(random_bytes(8));
+        $vars = [
+            'client_name' => 'Test Client',
+            'company_name' => 'Oasis Technologies',
+            'company_phone' => '+255 659 699 101',
+            'agent_name' => 'Admin',
+        ];
+        $res = oasisSendGhalaWhatsApp($gw['ghala'], $testPhone, $msg, $vars, $ref);
+        $status = !empty($res['ok']) ? 'SENT' : 'FAILED';
+        $pdo->prepare("
+            INSERT INTO sms_followup_logs (
+                tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
+                message_text, sender_id, reference, status, http_status, response_snippet, created_at
+            ) VALUES (?, NULL, NULL, 'WHATSAPP', ?, ?, 'SUPERADMIN_TEST', ?, 'Ghala WA', ?, ?, ?, ?, ?)
+        ")->execute([
+            (int) $currentUser['tenant_id'], $testPhone, $msisdn, $msg, $ref,
+            $status, (int) ($res['http_status'] ?? 0), substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $now,
+        ]);
+        if ($status === 'SENT') {
+            $_SESSION['flash_status'] = "Test WhatsApp message sent to {$msisdn} via Ghala API v2 (HTTP {$res['http_status']}).";
+        } else {
+            $_SESSION['flash_error'] = 'Ghala WhatsApp test failed: ' . ($res['error'] ?: 'Check Access Token, 24h window, or template name');
+        }
+        header('Location: /?tab=sa_gateways');
         exit;
     }
 }
 
 /**
- * Render the Bulk SMS TZ Automated Follow-Ups panel inside Leads & Dialer (/?tab=leads).
+ * Client Workspace POST action (preferences only — NO API keys handled on client side).
+ */
+function handleOasisBulkSmsActions(PortalEngine $engine, array $tenant, int $tenantId, string $method, string $uri): void
+{
+    if ($method !== 'POST' || $uri !== '/automation/sms/save') {
+        return;
+    }
+
+    $pdo = $engine->pdo;
+    $now = gmdate('Y-m-d H:i:s');
+    $existing = oasisGetTenantFollowupSettings($pdo, $tenant);
+
+    $smsEnabled = !empty($_POST['is_enabled']) ? 1 : 0;
+    $waEnabled = !empty($_POST['whatsapp_enabled']) ? 1 : 0;
+    $trigOut = !empty($_POST['trigger_unanswered_outbound']) ? 1 : 0;
+    $trigIn = !empty($_POST['trigger_missed_inbound']) ? 1 : 0;
+    $autoQueue = !empty($_POST['auto_queue_leads']) ? 1 : 0;
+    $cooldownHrs = max(1, min(48, (int) ($_POST['cooldown_hours'] ?? 4)));
+    $msgCooldownHrs = max(1, min(168, (int) ($_POST['sms_cooldown_hours'] ?? 24)));
+    $outTpl = trim((string) ($_POST['outbound_template'] ?? '')) ?: (string) $existing['outbound_template'];
+    $inTpl = trim((string) ($_POST['inbound_template'] ?? '')) ?: (string) $existing['inbound_template'];
+
+    $pdo->prepare("
+        INSERT INTO sms_automation_settings (
+            tenant_id, is_enabled, whatsapp_enabled,
+            trigger_unanswered_outbound, trigger_missed_inbound, auto_queue_leads,
+            cooldown_hours, sms_cooldown_hours, outbound_template, inbound_template, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(tenant_id) DO UPDATE SET
+            is_enabled = excluded.is_enabled,
+            whatsapp_enabled = excluded.whatsapp_enabled,
+            trigger_unanswered_outbound = excluded.trigger_unanswered_outbound,
+            trigger_missed_inbound = excluded.trigger_missed_inbound,
+            auto_queue_leads = excluded.auto_queue_leads,
+            cooldown_hours = excluded.cooldown_hours,
+            sms_cooldown_hours = excluded.sms_cooldown_hours,
+            outbound_template = excluded.outbound_template,
+            inbound_template = excluded.inbound_template,
+            updated_at = excluded.updated_at
+    ")->execute([
+        $tenantId, $smsEnabled, $waEnabled, $trigOut, $trigIn, $autoQueue,
+        $cooldownHrs, $msgCooldownHrs, $outTpl, $inTpl, $now,
+    ]);
+
+    $_SESSION['flash_status'] = 'Saved automated follow-up settings (SMS: ' . ($smsEnabled ? 'ON' : 'OFF') . ', WhatsApp: ' . ($waEnabled ? 'ON' : 'OFF') . ", Dialer Cooldown: {$cooldownHrs}h).";
+    header('Location: /?tab=leads#bulksms-tz');
+    exit;
+}
+
+/**
+ * Render Super Admin Master Gateways UI (`/?tab=sa_gateways`) for OasisTech BulkSMS & Ghala WhatsApp API.
+ */
+function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrfToken): void
+{
+    $pdo = $engine->pdo;
+    $gw = oasisGetPlatformGatewayConfig($pdo);
+    $hasBulkKey = trim($gw['bulksms']['api_key']) !== '';
+    $hasGhalaTok = trim($gw['ghala']['access_token']) !== '';
+    $fetchedTemplates = $_SESSION['sa_ghala_templates'] ?? null;
+    unset($_SESSION['sa_ghala_templates']);
+
+    $logs = $pdo->query("
+        SELECT l.*, t.name AS tenant_name
+        FROM sms_followup_logs l
+        LEFT JOIN tenants t ON t.id = l.tenant_id
+        ORDER BY l.id DESC
+        LIMIT 40
+    ")->fetchAll();
+    ?>
+    <div class="space-y-6">
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <!-- CARD 1: OasisTech BulkSMS (bulksms.oasistech.co.tz) -->
+            <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 space-y-5">
+                <div class="flex items-start justify-between gap-3">
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h2 class="text-base font-semibold text-[#202124] dark:text-white">OasisTech BulkSMS API</h2>
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold <?= ($gw['bulksms']['enabled'] && $hasBulkKey) ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-500' ?>">
+                                <?= ($gw['bulksms']['enabled'] && $hasBulkKey) ? 'CONNECTED' : 'NOT ENABLED' ?>
+                            </span>
+                        </div>
+                        <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1">
+                            Endpoint: <code>POST <?= htmlspecialchars($gw['bulksms']['base_url']) ?>/v1/sms</code> (Bearer Token auth)
+                        </p>
+                    </div>
+                    <form method="POST" action="/superadmin/gateways/check-bulksms-balance">
+                        <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                        <button type="submit" class="px-3 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] hover:bg-[#F1F3F4] dark:hover:bg-white/5 text-xs font-semibold transition">
+                            Check Balance
+                        </button>
+                    </form>
+                </div>
+
+                <form method="POST" action="/superadmin/gateways/save-bulksms" class="space-y-3.5">
+                    <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                    <label class="flex items-center gap-2.5 p-3 rounded-lg bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] cursor-pointer">
+                        <input type="checkbox" name="enabled" value="1" <?= $gw['bulksms']['enabled'] ? 'checked' : '' ?> class="w-4 h-4 accent-[#1A73E8]">
+                        <span class="text-xs font-semibold text-[#202124] dark:text-white">Enable OasisTech BulkSMS across client workspaces</span>
+                    </label>
+
+                    <div>
+                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Base URL</label>
+                        <input type="url" name="base_url" required value="<?= htmlspecialchars($gw['bulksms']['base_url']) ?>"
+                               class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">
+                            API Key (Bearer Token)
+                            <?php if ($hasBulkKey): ?><span class="text-[10px] text-emerald-600 dark:text-emerald-400 ml-1">Saved ✓ (masked)</span><?php endif; ?>
+                        </label>
+                        <input type="password" name="api_key" value="" placeholder="<?= $hasBulkKey ? 'Leave blank to keep saved API key' : 'Paste API Key from bulksms.oasistech.co.tz' ?>"
+                               class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Approved Sender ID</label>
+                        <input type="text" name="sender_id" maxlength="20" required value="<?= htmlspecialchars($gw['bulksms']['sender_id']) ?>" placeholder="e.g. BULK SMS TZ or OASISTECH"
+                               class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                    </div>
+
+                    <button type="submit" class="w-full py-2.5 rounded-lg bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-semibold transition">
+                        Save OasisTech BulkSMS Key
+                    </button>
+                </form>
+
+                <!-- Test OasisTech BulkSMS -->
+                <div class="pt-4 border-t border-[#E8EAED] dark:border-[#2D333E]">
+                    <p class="text-xs font-semibold text-[#202124] dark:text-white mb-2">Send Test SMS</p>
+                    <form method="POST" action="/superadmin/gateways/test-bulksms" class="flex flex-col sm:flex-row gap-2">
+                        <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                        <input type="text" name="test_phone" required placeholder="+255 659 699 101"
+                               class="flex-1 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                        <button type="submit" class="px-4 py-2 rounded-lg bg-[#061826] dark:bg-[#29B6F6] text-white dark:text-[#061826] text-xs font-bold shrink-0">
+                            Test SMS
+                        </button>
+                    </form>
+                </div>
+            </div>
+
+            <!-- CARD 2: Ghala WhatsApp API v2 (v2.ghala.io) -->
+            <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6 space-y-5">
+                <div class="flex items-start justify-between gap-3">
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h2 class="text-base font-semibold text-[#202124] dark:text-white">Ghala WhatsApp API (v2)</h2>
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold <?= ($gw['ghala']['enabled'] && $hasGhalaTok) ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-500' ?>">
+                                <?= ($gw['ghala']['enabled'] && $hasGhalaTok) ? 'CONNECTED' : 'NOT ENABLED' ?>
+                            </span>
+                        </div>
+                        <p class="text-xs text-[#5F6368] dark:text-slate-400 mt-1">
+                            Endpoint: <code>POST <?= htmlspecialchars($gw['ghala']['base_url']) ?>/api/v2/messages</code> (Meta/Ghala Access Token)
+                        </p>
+                    </div>
+                    <form method="POST" action="/superadmin/gateways/fetch-ghala-templates">
+                        <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                        <button type="submit" class="px-3 py-1.5 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] hover:bg-[#F1F3F4] dark:hover:bg-white/5 text-xs font-semibold transition">
+                            Fetch Templates
+                        </button>
+                    </form>
+                </div>
+
+                <form method="POST" action="/superadmin/gateways/save-ghala" class="space-y-3.5">
+                    <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                    <label class="flex items-center gap-2.5 p-3 rounded-lg bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] cursor-pointer">
+                        <input type="checkbox" name="enabled" value="1" <?= $gw['ghala']['enabled'] ? 'checked' : '' ?> class="w-4 h-4 accent-[#25D366]">
+                        <span class="text-xs font-semibold text-[#202124] dark:text-white">Enable Ghala WhatsApp follow-ups across client workspaces</span>
+                    </label>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Ghala Base URL</label>
+                            <input type="url" name="base_url" required value="<?= htmlspecialchars($gw['ghala']['base_url']) ?>"
+                                   class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">X-Phone-Number-Id (Optional)</label>
+                            <input type="text" name="phone_number_id" value="<?= htmlspecialchars($gw['ghala']['phone_number_id']) ?>" placeholder="Only if multi-number WABA"
+                                   class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                        </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">
+                            WhatsApp Access Token (Developer &rarr; Credentials)
+                            <?php if ($hasGhalaTok): ?><span class="text-[10px] text-emerald-600 dark:text-emerald-400 ml-1">Saved ✓ (masked)</span><?php endif; ?>
+                        </label>
+                        <input type="password" name="access_token" value="" placeholder="<?= $hasGhalaTok ? 'Leave blank to keep saved Ghala token' : 'Paste Ghala WhatsApp Access Token' ?>"
+                               class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                            <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Send Mode</label>
+                            <select name="message_mode" class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-2 text-xs font-semibold">
+                                <option value="template" <?= $gw['ghala']['message_mode'] === 'template' ? 'selected' : '' ?>>Template (Recommended)</option>
+                                <option value="text" <?= $gw['ghala']['message_mode'] === 'text' ? 'selected' : '' ?>>Text (24h window only)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Template Name</label>
+                            <input type="text" name="template_name" value="<?= htmlspecialchars($gw['ghala']['template_name']) ?>" placeholder="e.g. missed_call_followup"
+                                   class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Language</label>
+                            <input type="text" name="template_language" value="<?= htmlspecialchars($gw['ghala']['template_language']) ?>" placeholder="en_US or sw"
+                                   class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                        </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">Template Body Variables (comma-separated, leave blank if none)</label>
+                        <input type="text" name="template_params" value="<?= htmlspecialchars($gw['ghala']['template_params']) ?>" placeholder="{client_name},{company_name},{company_phone}"
+                               class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                        <p class="text-[10px] text-[#5F6368] dark:text-slate-400 mt-1">Meta requires an approved <strong>Template</strong> to initiate WhatsApp messages outside the 24-hour customer chat window.</p>
+                    </div>
+
+                    <button type="submit" class="w-full py-2.5 rounded-lg bg-[#25D366] hover:bg-[#1EBE5D] text-[#061826] text-xs font-extrabold transition">
+                        Save Ghala WhatsApp Credentials
+                    </button>
+                </form>
+
+                <?php if (is_array($fetchedTemplates) && !empty($fetchedTemplates)): ?>
+                    <div class="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 text-xs">
+                        <p class="font-bold text-emerald-700 dark:text-emerald-300 mb-1.5">Approved Ghala Templates:</p>
+                        <div class="flex flex-wrap gap-1.5">
+                            <?php foreach ($fetchedTemplates as $tpl): ?>
+                                <span class="px-2 py-0.5 rounded bg-white dark:bg-[#13161B] border border-emerald-300/60 font-mono text-[11px]">
+                                    <?= htmlspecialchars((string) ($tpl['name'] ?? 'unnamed')) ?> (<?= htmlspecialchars((string) ($tpl['language'] ?? '')) ?>)
+                                </span>
+                            <?php endforeach; ?>
+                        </div>
+                    </div>
+                <?php endif; ?>
+
+                <!-- Test Ghala WhatsApp -->
+                <div class="pt-4 border-t border-[#E8EAED] dark:border-[#2D333E]">
+                    <p class="text-xs font-semibold text-[#202124] dark:text-white mb-2">Send Test WhatsApp Message</p>
+                    <form method="POST" action="/superadmin/gateways/test-ghala" class="flex flex-col sm:flex-row gap-2">
+                        <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+                        <input type="text" name="test_phone" required placeholder="+255 659 699 101"
+                               class="flex-1 rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
+                        <button type="submit" class="px-4 py-2 rounded-lg bg-[#25D366] hover:bg-[#1EBE5D] text-[#061826] text-xs font-extrabold shrink-0">
+                            Test WhatsApp
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+
+        <!-- Platform-Wide SMS & WhatsApp Delivery Log -->
+        <div class="rounded-xl bg-white dark:bg-[#1B1F27] border border-[#E8EAED] dark:border-[#2D333E] p-6">
+            <h3 class="text-sm font-semibold text-[#202124] dark:text-white mb-3">Platform-Wide SMS &amp; WhatsApp Delivery Log (Last <?= count($logs) ?>)</h3>
+            <?php if (empty($logs)): ?>
+                <p class="text-xs text-[#5F6368] dark:text-slate-400">No automated or test messages sent yet. Save your keys above and send a test message to verify live delivery.</p>
+            <?php else: ?>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left border-collapse text-xs">
+                        <thead>
+                            <tr class="border-b border-[#E8EAED] dark:border-[#2D333E] text-[11px] uppercase text-[#5F6368] dark:text-slate-400">
+                                <th class="py-2 px-2">Time (UTC)</th>
+                                <th class="py-2 px-2">Channel</th>
+                                <th class="py-2 px-2">Account</th>
+                                <th class="py-2 px-2">Recipient</th>
+                                <th class="py-2 px-2">Trigger &amp; Message</th>
+                                <th class="py-2 px-2">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-[#F1F3F4] dark:divide-[#2D333E]">
+                            <?php foreach ($logs as $lg):
+                                $isWa = strtoupper((string) ($lg['channel'] ?? 'SMS')) === 'WHATSAPP';
+                            ?>
+                                <tr>
+                                    <td class="py-2 px-2 font-mono text-[11px] text-[#5F6368] whitespace-nowrap"><?= htmlspecialchars((string) $lg['created_at']) ?></td>
+                                    <td class="py-2 px-2 whitespace-nowrap">
+                                        <span class="px-2 py-0.5 rounded font-bold text-[10px] <?= $isWa ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-sky-500/15 text-[#0288D1] dark:text-[#38BDF8]' ?>">
+                                            <?= $isWa ? 'WHATSAPP' : 'SMS' ?>
+                                        </span>
+                                    </td>
+                                    <td class="py-2 px-2 font-medium whitespace-nowrap"><?= htmlspecialchars((string) ($lg['tenant_name'] ?: 'Platform')) ?></td>
+                                    <td class="py-2 px-2 font-mono whitespace-nowrap"><?= htmlspecialchars((string) $lg['msisdn']) ?></td>
+                                    <td class="py-2 px-2 max-w-md">
+                                        <p class="truncate text-[#202124] dark:text-slate-200"><strong><?= htmlspecialchars((string) $lg['trigger_type']) ?>:</strong> <?= htmlspecialchars((string) $lg['message_text']) ?></p>
+                                        <?php if ($lg['status'] !== 'SENT' && !empty($lg['response_snippet'])): ?>
+                                            <p class="text-[10px] text-rose-500 font-mono truncate"><?= htmlspecialchars((string) $lg['response_snippet']) ?></p>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td class="py-2 px-2 whitespace-nowrap">
+                                        <span class="px-2 py-0.5 rounded font-bold text-[10px] <?= $lg['status'] === 'SENT' ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-rose-500/15 text-rose-600 dark:text-rose-400' ?>">
+                                            <?= htmlspecialchars((string) $lg['status']) ?><?= !empty($lg['http_status']) ? (' · ' . (int) $lg['http_status']) : '' ?>
+                                        </span>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+            <?php endif; ?>
+        </div>
+    </div>
+    <?php
+}
+
+/**
+ * Render Client Workspace Automated Follow-Up Controls inside Leads & Dialer (`/?tab=leads#bulksms-tz`).
+ * Never exposes Super Admin API keys!
  */
 function renderOasisBulkSmsSection(PDO $pdo, array $tenant, string $csrfToken): void
 {
     $tenantId = (int) ($tenant['id'] ?? 0);
-    $cfg = oasisGetBulkSmsSettings($pdo, $tenant);
-    $hasSecret = trim((string) ($cfg['client_secret'] ?? '')) !== '';
-    $isEnabled = (int) ($cfg['is_enabled'] ?? 0) === 1;
+    $cfg = oasisGetTenantFollowupSettings($pdo, $tenant);
+    $gw = oasisGetPlatformGatewayConfig($pdo);
 
-    $logStmt = $pdo->prepare("
-        SELECT * FROM sms_followup_logs
-        WHERE tenant_id = ?
-        ORDER BY id DESC
-        LIMIT 25
-    ");
+    $smsPlatformReady = $gw['bulksms']['enabled'] && trim($gw['bulksms']['api_key']) !== '';
+    $waPlatformReady = $gw['ghala']['enabled'] && trim($gw['ghala']['access_token']) !== '';
+    $smsOn = (int) ($cfg['is_enabled'] ?? 0) === 1;
+    $waOn = (int) ($cfg['whatsapp_enabled'] ?? 0) === 1;
+
+    $logStmt = $pdo->prepare("SELECT * FROM sms_followup_logs WHERE tenant_id = ? ORDER BY id DESC LIMIT 25");
     $logStmt->execute([$tenantId]);
-    $smsLogs = $logStmt->fetchAll();
-
-    $sentCount = (int) ($pdo->query("SELECT COUNT(*) FROM sms_followup_logs WHERE tenant_id = {$tenantId} AND status = 'SENT'")->fetchColumn() ?: 0);
-    $failedCount = (int) ($pdo->query("SELECT COUNT(*) FROM sms_followup_logs WHERE tenant_id = {$tenantId} AND status = 'FAILED'")->fetchColumn() ?: 0);
+    $logs = $logStmt->fetchAll();
     ?>
     <div id="bulksms-tz" class="mt-6 space-y-6">
         <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
             <div class="flex flex-wrap items-start justify-between gap-3 mb-5">
                 <div>
-                    <div class="flex flex-wrap items-center gap-2">
-                        <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Automated Follow-Up SMS (Bulk SMS TZ)</h3>
-                        <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold <?= $isEnabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400' ?>">
-                            <?= $isEnabled ? 'AUTO-SMS LIVE' : 'AUTO-SMS PAUSED' ?>
-                        </span>
-                    </div>
+                    <h3 class="text-base font-bold text-[#1A1D21] dark:text-white">Automated Follow-Ups (Oasis BulkSMS &amp; Ghala WhatsApp)</h3>
                     <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                        When an outgoing call goes unanswered (0s talk time), automatically queue the client with a <strong><?= (int) $cfg['cooldown_hours'] ?>-hour dialer cooldown</strong> and send a branded SMS via <strong>Bulk SMS TZ</strong> — 100% server-side &amp; Google Play safe.
+                        Stop manually redialing unanswered clients 4–5 times an hour — auto-queue them with a <strong><?= (int) $cfg['cooldown_hours'] ?>-hour dialer cooldown</strong> and automatically send a polite SMS and/or WhatsApp follow-up.
                     </p>
                 </div>
-                <div class="flex items-center gap-2 text-xs">
-                    <span class="px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-bold"><?= $sentCount ?> Sent</span>
-                    <?php if ($failedCount > 0): ?>
-                        <span class="px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 font-bold"><?= $failedCount ?> Failed</span>
-                    <?php endif; ?>
+                <div class="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                    <span class="px-2.5 py-1 rounded-full <?= $smsPlatformReady ? 'bg-sky-500/15 text-[#0288D1] dark:text-[#38BDF8]' : 'bg-slate-100 dark:bg-slate-800 text-slate-500' ?>">
+                        Oasis BulkSMS: <?= $smsPlatformReady ? 'Ready' : 'Admin Setup Pending' ?>
+                    </span>
+                    <span class="px-2.5 py-1 rounded-full <?= $waPlatformReady ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'bg-slate-100 dark:bg-slate-800 text-slate-500' ?>">
+                        Ghala WhatsApp: <?= $waPlatformReady ? 'Ready' : 'Admin Setup Pending' ?>
+                    </span>
                 </div>
             </div>
 
-            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                <!-- Left 2 Cols: Bulk SMS TZ Credentials, Rules & Templates -->
-                <form method="POST" action="/automation/sms/save" class="lg:col-span-2 space-y-4">
-                    <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
+            <form method="POST" action="/automation/sms/save" class="space-y-4">
+                <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
 
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
-                            <input type="checkbox" name="is_enabled" value="1" <?= $isEnabled ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
-                            <span class="text-xs">
-                                <strong class="block text-[#1A1D21] dark:text-white">Enable Bulk SMS TZ</strong>
-                                <span class="text-[11px] text-slate-500">Send automated SMS</span>
-                            </span>
-                        </label>
-                        <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
-                            <input type="checkbox" name="trigger_unanswered_outbound" value="1" <?= (int) $cfg['trigger_unanswered_outbound'] === 1 ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
-                            <span class="text-xs">
-                                <strong class="block text-[#1A1D21] dark:text-white">Unanswered Outbound</strong>
-                                <span class="text-[11px] text-slate-500">Outgoing call with 0s duration</span>
-                            </span>
-                        </label>
-                        <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
-                            <input type="checkbox" name="auto_queue_leads" value="1" <?= (int) $cfg['auto_queue_leads'] === 1 ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
-                            <span class="text-xs">
-                                <strong class="block text-[#1A1D21] dark:text-white">Auto-Queue Leads</strong>
-                                <span class="text-[11px] text-slate-500">Add to dialer with cooldown</span>
-                            </span>
-                        </label>
-                    </div>
-
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div>
-                            <label class="block text-xs font-bold mb-1">Bulk SMS TZ Client ID</label>
-                            <input type="text" name="client_id" value="<?= htmlspecialchars((string) ($cfg['client_id'] ?? '')) ?>" placeholder="Your FastHub / Bulk SMS TZ clientId"
-                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs font-mono">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-bold mb-1">
-                                Client Secret
-                                <?php if ($hasSecret): ?><span class="text-[10px] text-emerald-500 font-semibold ml-1">(Saved ✓)</span><?php endif; ?>
-                            </label>
-                            <input type="password" name="client_secret" value="" placeholder="<?= $hasSecret ? 'Leave blank to keep saved secret' : 'Your clientSecret' ?>"
-                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs font-mono">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-bold mb-1">Approved Sender ID</label>
-                            <input type="text" name="sender_id" maxlength="20" value="<?= htmlspecialchars((string) ($cfg['sender_id'] ?? '')) ?>" placeholder="e.g. OASISTECH"
-                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs font-mono uppercase">
-                        </div>
-                    </div>
-
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div>
-                            <label class="block text-xs font-bold mb-1">Dialer Retry Cooldown (Hours)</label>
-                            <input type="number" min="1" max="48" name="cooldown_hours" value="<?= (int) $cfg['cooldown_hours'] ?>"
-                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs font-bold">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-bold mb-1">SMS Cooldown per Client (Hours)</label>
-                            <input type="number" min="1" max="168" name="sms_cooldown_hours" value="<?= (int) $cfg['sms_cooldown_hours'] ?>"
-                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs font-bold">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-bold mb-1">Bulk SMS TZ Endpoint URL</label>
-                            <input type="url" name="api_url" value="<?= htmlspecialchars((string) ($cfg['api_url'] ?: OASIS_BULKSMS_TZ_DEFAULT_URL)) ?>"
-                                   class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs font-mono">
-                        </div>
-                    </div>
-
-                    <div>
-                        <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
-                            <label class="text-xs font-bold">Unanswered Outbound SMS Message</label>
-                            <span class="text-[10px] text-slate-400">Variables: <code>{client_name}</code> <code>{company_name}</code> <code>{company_phone}</code> <code>{agent_name}</code></span>
-                        </div>
-                        <textarea name="outbound_template" rows="2" maxlength="480"
-                                  class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs"><?= htmlspecialchars((string) $cfg['outbound_template']) ?></textarea>
-                    </div>
-
-                    <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-                        <label class="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
-                            <input type="checkbox" name="trigger_missed_inbound" value="1" <?= (int) $cfg['trigger_missed_inbound'] === 1 ? 'checked' : '' ?> class="w-4 h-4 accent-[#0288D1]">
-                            <span>Also auto-SMS on missed incoming calls</span>
-                        </label>
-                        <button type="submit" class="px-5 py-2.5 rounded-xl bg-[#061826] dark:bg-[#29B6F6] text-white dark:text-[#061826] text-xs font-extrabold hover:opacity-95 transition">
-                            Save Bulk SMS TZ Settings
-                        </button>
-                    </div>
-                </form>
-
-                <!-- Right Col: Send Live Test SMS -->
-                <div class="rounded-xl bg-slate-50 dark:bg-[#1A2232] border border-slate-200 dark:border-slate-700 p-4 flex flex-col justify-between gap-4">
-                    <div>
-                        <h4 class="text-sm font-bold text-[#1A1D21] dark:text-white">Send Live Test SMS</h4>
-                        <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                            Verify your Bulk SMS TZ credentials &amp; approved Sender ID by sending a real test message to your phone right now.
-                        </p>
-                        <form method="POST" action="/automation/sms/test" class="mt-3 space-y-3">
-                            <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
-                            <div>
-                                <label class="block text-[11px] font-bold mb-1">Test Phone Number (TZ)</label>
-                                <input type="text" name="test_phone" required placeholder="e.g. +255 659 699 101"
-                                       class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs font-mono">
-                            </div>
-                            <div>
-                                <label class="block text-[11px] font-bold mb-1">Custom Message (Optional)</label>
-                                <textarea name="test_message" rows="2" placeholder="Leave blank to test your Unanswered Outbound template"
-                                          class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs"></textarea>
-                            </div>
-                            <button type="submit" class="w-full py-2.5 rounded-xl bg-[#1A73E8] hover:bg-blue-700 text-white text-xs font-extrabold transition">
-                                Send Test SMS via Bulk SMS TZ
-                            </button>
-                        </form>
-                    </div>
-                    <p class="text-[10px] text-slate-500 dark:text-slate-400 border-t border-slate-200 dark:border-slate-700 pt-2.5">
-                        Anti-spam guard: historical/2AM backup imports never trigger SMS, and the same number will not receive duplicate SMS during the cooldown window.
-                    </p>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
+                        <input type="checkbox" name="auto_queue_leads" value="1" <?= (int) $cfg['auto_queue_leads'] === 1 ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
+                        <span class="text-xs">
+                            <strong class="block text-[#1A1D21] dark:text-white">Auto-Queue Leads</strong>
+                            <span class="text-[11px] text-slate-500">Queue unanswered calls w/ cooldown</span>
+                        </span>
+                    </label>
+                    <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
+                        <input type="checkbox" name="is_enabled" value="1" <?= $smsOn ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
+                        <span class="text-xs">
+                            <strong class="block text-[#1A1D21] dark:text-white">Auto-Send SMS</strong>
+                            <span class="text-[11px] text-slate-500">Via OasisTech BulkSMS</span>
+                        </span>
+                    </label>
+                    <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
+                        <input type="checkbox" name="whatsapp_enabled" value="1" <?= $waOn ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#25D366]">
+                        <span class="text-xs">
+                            <strong class="block text-[#1A1D21] dark:text-white">Auto-Send WhatsApp</strong>
+                            <span class="text-[11px] text-slate-500">Via Ghala WhatsApp API</span>
+                        </span>
+                    </label>
+                    <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] cursor-pointer">
+                        <input type="checkbox" name="trigger_unanswered_outbound" value="1" <?= (int) $cfg['trigger_unanswered_outbound'] === 1 ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#0288D1]">
+                        <span class="text-xs">
+                            <strong class="block text-[#1A1D21] dark:text-white">Unanswered Outbound</strong>
+                            <span class="text-[11px] text-slate-500">Trigger on 0s outgoing calls</span>
+                        </span>
+                    </label>
                 </div>
-            </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-bold mb-1">Leads &amp; Dialer Retry Cooldown (Hours)</label>
+                        <input type="number" min="1" max="48" name="cooldown_hours" value="<?= (int) $cfg['cooldown_hours'] ?>"
+                               class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs font-bold">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold mb-1">SMS / WhatsApp Cooldown per Client (Hours)</label>
+                        <input type="number" min="1" max="168" name="sms_cooldown_hours" value="<?= (int) $cfg['sms_cooldown_hours'] ?>"
+                               class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs font-bold">
+                    </div>
+                </div>
+
+                <div>
+                    <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+                        <label class="text-xs font-bold">Unanswered Outbound Message</label>
+                        <span class="text-[10px] text-slate-400">Variables: <code>{client_name}</code> <code>{company_name}</code> <code>{company_phone}</code> <code>{agent_name}</code></span>
+                    </div>
+                    <textarea name="outbound_template" rows="2" maxlength="480"
+                              class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2 text-xs"><?= htmlspecialchars((string) $cfg['outbound_template']) ?></textarea>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <label class="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                        <input type="checkbox" name="trigger_missed_inbound" value="1" <?= (int) $cfg['trigger_missed_inbound'] === 1 ? 'checked' : '' ?> class="w-4 h-4 accent-[#0288D1]">
+                        <span>Also auto-follow-up on missed incoming calls</span>
+                    </label>
+                    <button type="submit" class="px-5 py-2.5 rounded-xl bg-[#061826] dark:bg-[#29B6F6] text-white dark:text-[#061826] text-xs font-extrabold hover:opacity-95 transition">
+                        Save Follow-Up Settings
+                    </button>
+                </div>
+            </form>
         </div>
 
-        <!-- Recent Bulk SMS TZ Delivery Log -->
-        <?php if (!empty($smsLogs)): ?>
+        <?php if (!empty($logs)): ?>
             <div class="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6">
-                <h4 class="text-sm font-bold text-[#1A1D21] dark:text-white mb-3">Recent Bulk SMS TZ Follow-Up Log (Last <?= count($smsLogs) ?>)</h4>
+                <h4 class="text-sm font-bold text-[#1A1D21] dark:text-white mb-3">Recent Automated SMS &amp; WhatsApp Follow-Ups (Last <?= count($logs) ?>)</h4>
                 <div class="overflow-x-auto">
                     <table class="w-full text-left border-collapse text-xs">
                         <thead>
                             <tr class="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-400">
                                 <th class="py-2.5 px-2">Time (UTC)</th>
+                                <th class="py-2.5 px-2">Channel</th>
                                 <th class="py-2.5 px-2">Recipient</th>
-                                <th class="py-2.5 px-2">Trigger</th>
                                 <th class="py-2.5 px-2">Message</th>
                                 <th class="py-2.5 px-2">Status</th>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <?php foreach ($smsLogs as $sl): ?>
+                            <?php foreach ($logs as $sl):
+                                $isWa = strtoupper((string) ($sl['channel'] ?? 'SMS')) === 'WHATSAPP';
+                            ?>
                                 <tr>
                                     <td class="py-2.5 px-2 font-mono text-[11px] text-slate-500 whitespace-nowrap"><?= htmlspecialchars((string) $sl['created_at']) ?></td>
-                                    <td class="py-2.5 px-2 font-mono font-semibold whitespace-nowrap"><?= htmlspecialchars((string) $sl['msisdn']) ?></td>
                                     <td class="py-2.5 px-2 whitespace-nowrap">
-                                        <span class="px-2 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#38BDF8] text-[10px] font-bold"><?= htmlspecialchars((string) $sl['trigger_type']) ?></span>
+                                        <span class="px-2 py-0.5 rounded font-bold text-[10px] <?= $isWa ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'bg-sky-500/15 text-[#0288D1] dark:text-[#38BDF8]' ?>">
+                                            <?= $isWa ? 'WHATSAPP' : 'SMS' ?>
+                                        </span>
                                     </td>
-                                    <td class="py-2.5 px-2 max-w-md text-slate-600 dark:text-slate-300">
-                                        <p class="truncate"><?= htmlspecialchars((string) $sl['message_text']) ?></p>
-                                        <?php if ($sl['status'] !== 'SENT' && !empty($sl['response_snippet'])): ?>
-                                            <p class="text-[10px] text-rose-500 font-mono truncate"><?= htmlspecialchars((string) $sl['response_snippet']) ?></p>
-                                        <?php endif; ?>
-                                    </td>
+                                    <td class="py-2.5 px-2 font-mono font-semibold whitespace-nowrap"><?= htmlspecialchars((string) $sl['msisdn']) ?></td>
+                                    <td class="py-2.5 px-2 max-w-md text-slate-600 dark:text-slate-300 truncate"><?= htmlspecialchars((string) $sl['message_text']) ?></td>
                                     <td class="py-2.5 px-2 whitespace-nowrap">
                                         <span class="px-2 py-0.5 rounded font-bold text-[10px] <?= $sl['status'] === 'SENT' ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-rose-500/15 text-rose-600 dark:text-rose-400' ?>">
-                                            <?= htmlspecialchars((string) $sl['status']) ?><?= !empty($sl['http_status']) ? (' · ' . (int) $sl['http_status']) : '' ?>
+                                            <?= htmlspecialchars((string) $sl['status']) ?>
                                         </span>
                                     </td>
                                 </tr>

@@ -284,10 +284,7 @@ class PortalEngine
             CREATE TABLE IF NOT EXISTS sms_automation_settings (
                 tenant_id INTEGER PRIMARY KEY,
                 is_enabled INTEGER NOT NULL DEFAULT 0,
-                api_url TEXT NOT NULL DEFAULT 'https://bulksms.fasthub.co.tz/api/sms/send',
-                client_id TEXT,
-                client_secret TEXT,
-                sender_id TEXT,
+                whatsapp_enabled INTEGER NOT NULL DEFAULT 0,
                 trigger_unanswered_outbound INTEGER NOT NULL DEFAULT 1,
                 trigger_missed_inbound INTEGER NOT NULL DEFAULT 0,
                 auto_queue_leads INTEGER NOT NULL DEFAULT 1,
@@ -303,6 +300,7 @@ class PortalEngine
                 tenant_id INTEGER NOT NULL,
                 agent_id INTEGER,
                 call_log_id INTEGER,
+                channel TEXT NOT NULL DEFAULT 'SMS',
                 client_phone TEXT NOT NULL,
                 msisdn TEXT NOT NULL,
                 trigger_type TEXT NOT NULL DEFAULT 'UNANSWERED_OUTBOUND',
@@ -317,6 +315,8 @@ class PortalEngine
             CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_msisdn ON sms_followup_logs(tenant_id, msisdn, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_created ON sms_followup_logs(tenant_id, created_at DESC);
         ");
+        $this->ensureColumn('sms_automation_settings', 'whatsapp_enabled', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('sms_followup_logs', 'channel', "TEXT NOT NULL DEFAULT 'SMS'");
 
         // Dynamic Subscription Plans table (editable from Super Admin)
         $this->pdo->exec("

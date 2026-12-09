@@ -29,7 +29,7 @@ function oasisIsSuperAdmin(?array $user): bool
 
 function oasisIsSuperAdminTab(string $tab): bool
 {
-    return in_array($tab, ['sa_overview', 'sa_accounts', 'sa_users', 'sa_plans', 'sa_debug', 'superadmin'], true);
+    return in_array($tab, ['sa_overview', 'sa_accounts', 'sa_users', 'sa_plans', 'sa_gateways', 'sa_debug', 'superadmin'], true);
 }
 
 /**
@@ -254,7 +254,12 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
         exit;
     }
 
-    // 7. Debug Mode & System Health Actions
+    // 7. Platform Messaging Gateways (OasisTech BulkSMS & Ghala WhatsApp API)
+    if (str_starts_with($uri, '/superadmin/gateways/') && function_exists('handleOasisSuperAdminGatewayActions')) {
+        handleOasisSuperAdminGatewayActions($engine, $currentUser, $method, $uri);
+    }
+
+    // 8. Debug Mode & System Health Actions
     if ($uri === '/superadmin/debug/toggle-mode') {
         if (function_exists('oasisIsDebugModeEnabled') && function_exists('oasisSetDebugMode')) {
             $next = !oasisIsDebugModeEnabled($pdo);
@@ -936,6 +941,14 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
                 <?php endforeach; ?>
             </div>
         </div>
+    <?php elseif ($section === 'sa_gateways'): ?>
+        <?php
+        if (function_exists('renderOasisSuperAdminGatewaysSection')) {
+            renderOasisSuperAdminGatewaysSection($engine, $saCsrf);
+        } else {
+            echo '<div class="rounded-xl bg-rose-50 border border-rose-200 p-5 text-xs text-rose-700">Messaging gateways module is missing.</div>';
+        }
+        ?>
     <?php elseif ($section === 'sa_debug'): ?>
         <?php
         if (function_exists('renderOasisSuperAdminDebugSection')) {

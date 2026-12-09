@@ -1083,6 +1083,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         ['tab' => 'sa_accounts', 'label' => 'Client Accounts', 'badge' => null, 'icon' => '<path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/>'],
                         ['tab' => 'sa_users', 'label' => 'Users & Passwords', 'badge' => null, 'icon' => '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/>'],
                         ['tab' => 'sa_plans', 'label' => 'Plans & Pricing', 'badge' => null, 'icon' => '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>'],
+                        ['tab' => 'sa_gateways', 'label' => 'SMS & WhatsApp APIs', 'badge' => null, 'icon' => '<path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/>'],
                         ['tab' => 'sa_debug', 'label' => 'Debug & Health', 'badge' => $saErr24h > 0 ? $saErr24h : ($saDebugOn ? 'ON' : null), 'badge_danger' => $saErr24h > 0, 'icon' => '<path d="M12 20v-6"/><path d="M8 20v-2a4 4 0 018 0v2"/><path d="M6 12h12"/><path d="M12 4a4 4 0 014 4v4H8V8a4 4 0 014-4z"/><path d="M4 8l4 2"/><path d="M20 8l-4 2"/><path d="M4 16l4-2"/><path d="M20 16l-4-2"/>'],
                     ];
                 } else {
@@ -1176,6 +1177,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         'sa_accounts' => 'Client Accounts',
                         'sa_users' => 'Users & Passwords',
                         'sa_plans' => 'Plans & Pricing',
+                        'sa_gateways' => 'SMS & WhatsApp APIs',
                         'sa_debug' => 'Debug & System Health',
                         'analytics' => 'Analytics, Target vs Actual & Insights',
                         'reports' => 'Call Reports',
@@ -2879,7 +2881,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
     <!-- Role-Aware Mobile Bottom Tab Bar -->
     <nav class="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#1B1F27]/95 backdrop-blur border-t border-[#E8EAED] dark:border-[#2D333E] px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
         <?php if ($isInSuperAdminMode): ?>
-            <div class="grid grid-cols-5 gap-1 text-center text-[10px] font-medium">
+            <div class="grid grid-cols-6 gap-1 text-center text-[10px] font-medium">
                 <a href="/?tab=sa_overview" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'sa_overview' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
                     <span>Revenue</span>
@@ -2895,6 +2897,10 @@ foreach ($rtStmt->fetchAll() as $rr) {
                 <a href="/?tab=sa_plans" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'sa_plans' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/></svg>
                     <span>Pricing</span>
+                </a>
+                <a href="/?tab=sa_gateways" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'sa_gateways' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/></svg>
+                    <span>APIs</span>
                 </a>
                 <a href="/?tab=sa_debug" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 <?= $activeTab === 'sa_debug' ? 'text-[#1967D2] dark:text-[#8AB4F8] bg-[#E8F0FE] dark:bg-[#1A73E8]/20' : 'text-[#5F6368] dark:text-slate-400' ?>">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M12 20v-6"/><path d="M6 12h12"/><path d="M12 4a4 4 0 014 4v4H8V8a4 4 0 014-4z"/></svg>
