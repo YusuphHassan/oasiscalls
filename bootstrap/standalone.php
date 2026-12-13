@@ -184,6 +184,11 @@ class PortalEngine
         $this->ensureColumn('tenants', 'business_email', 'TEXT');
         $this->ensureColumn('tenants', 'industry', 'TEXT');
         $this->ensureColumn('tenants', 'country', "TEXT DEFAULT 'Tanzania'");
+        $this->ensureColumn('tenants', 'trial_ends_at', 'TEXT');
+        $this->ensureColumn('tenants', 'next_billing_at', 'TEXT');
+        $this->ensureColumn('tenants', 'billing_status', "TEXT DEFAULT 'TRIAL'");
+        $this->ensureColumn('tenants', 'last_trial_reminder_at', 'TEXT');
+        $this->ensureColumn('tenants', 'last_payment_reminder_at', 'TEXT');
         $this->ensureColumn('portal_users', 'is_super_admin', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('portal_users', 'phone', 'TEXT');
         $this->ensureColumn('portal_users', 'job_title', 'TEXT');
@@ -314,6 +319,15 @@ class PortalEngine
             );
             CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_msisdn ON sms_followup_logs(tenant_id, msisdn, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_sms_logs_tenant_created ON sms_followup_logs(tenant_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS whatsapp_onboarding_sessions (
+                msisdn TEXT PRIMARY KEY,
+                step TEXT NOT NULL DEFAULT 'ASK_NAME',
+                full_name TEXT,
+                company_name TEXT,
+                email TEXT,
+                updated_at TEXT NOT NULL
+            );
         ");
         $this->ensureColumn('sms_automation_settings', 'whatsapp_enabled', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('sms_automation_settings', 'sender_id', 'TEXT');

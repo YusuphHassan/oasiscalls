@@ -350,6 +350,7 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         $name = trim((string) ($_POST['name'] ?? ''));
         $company = trim((string) ($_POST['company_name'] ?? ''));
         $email = strtolower(trim((string) ($_POST['email'] ?? '')));
+        $phone = trim((string) ($_POST['phone'] ?? ''));
         $password = (string) ($_POST['password'] ?? '');
         $confirm = (string) ($_POST['password_confirmation'] ?? '');
         $currency = in_array(strtoupper((string) ($_POST['currency'] ?? 'TZS')), ['TZS', 'KES', 'USD'], true)
@@ -382,17 +383,19 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
 
         $baseSlug = preg_replace('/[^a-z0-9]+/', '-', strtolower($company)) ?: 'workspace';
         $slug = trim($baseSlug, '-') . '-' . random_int(1000, 9999);
+        $trialDays = function_exists('oasisGetLifecycleSettings') ? (int) (oasisGetLifecycleSettings($pdo)['trial_days'] ?? 7) : 7;
+        $trialEndsAt = gmdate('Y-m-d H:i:s', time() + ($trialDays * 86400));
 
         $pdo->prepare("
-            INSERT INTO tenants (name, slug, plan_code, billing_cycle, currency, created_at, updated_at)
-            VALUES (?, ?, 'starter', 'monthly', ?, ?, ?)
-        ")->execute([$company, $slug, $currency, $now, $now]);
+            INSERT INTO tenants (name, slug, plan_code, billing_cycle, currency, business_phone, business_email, trial_ends_at, billing_status, created_at, updated_at)
+            VALUES (?, ?, 'starter', 'monthly', ?, ?, ?, ?, 'TRIAL', ?, ?)
+        ")->execute([$company, $slug, $currency, $phone !== '' ? mb_substr($phone, 0, 40) : null, $email, $trialEndsAt, $now, $now]);
         $newTenantId = (int) $pdo->lastInsertId();
 
         $pdo->prepare("
-            INSERT INTO portal_users (tenant_id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'owner', 1, ?, ?, ?)
-        ")->execute([$newTenantId, $name, $email, password_hash($password, PASSWORD_DEFAULT), $now, $now, $now]);
+            INSERT INTO portal_users (tenant_id, name, email, phone, password_hash, role, is_active, last_login_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'owner', 1, ?, ?, ?)
+        ")->execute([$newTenantId, $name, $email, $phone !== '' ? mb_substr($phone, 0, 40) : null, password_hash($password, PASSWORD_DEFAULT), $now, $now, $now]);
         $newUserId = (int) $pdo->lastInsertId();
 
         // Provision first agent + unique 6-digit pairing code
@@ -403,9 +406,9 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         } while ($chk->fetchColumn());
 
         $pdo->prepare("
-            INSERT INTO agents (tenant_id, name, pairing_code, tracked_sim_slot, created_at, updated_at)
-            VALUES (?, ?, ?, 'BOTH', ?, ?)
-        ")->execute([$newTenantId, $name . ' (Primary)', $code, $now, $now]);
+            INSERT INTO agents (tenant_id, name, phone_number, pairing_code, tracked_sim_slot, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'BOTH', ?, ?)
+        ")->execute([$newTenantId, $name . ' (Primary)', $phone !== '' ? mb_substr($phone, 0, 40) : null, $code, $now, $now]);
 
         // Provision initial Operational System API Key (store masked preview only)
         $apiKey = 'oas_live_' . bin2hex(random_bytes(16));
@@ -415,12 +418,20 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
             VALUES (?, 'Main Operational System Key', ?, ?, ?, 'calls:read,reports:read,leads:read,leads:write,agents:read', 1, ?)
         ")->execute([$newTenantId, substr($apiKey, 0, 14), hash('sha256', $apiKey), $maskedKey, $now]);
 
+        // Send instant Welcome SMS & WhatsApp if phone provided
+        if ($phone !== '' && function_exists('oasisSendCustomerWelcome')) {
+            try {
+                oasisSendCustomerWelcome($pdo, $newTenantId, $name, $company, $phone, $code);
+            } catch (\Throwable $ignored) {
+            }
+        }
+
         session_regenerate_id(true);
         $_SESSION['portal_user_id'] = $newUserId;
         $_SESSION['portal_tenant_id'] = $newTenantId;
         $_SESSION['csrf_token'] = bin2hex(random_bytes(24));
         oasisIssueRememberToken($pdo, $newUserId);
-        $_SESSION['flash_status'] = "Welcome to Oasis Calls, {$name}! Your 6-digit Android Pairing Code is {$code}.";
+        $_SESSION['flash_status'] = "Welcome to Oasis Calls, {$name}! Your {$trialDays}-day free trial is active. Pairing Code: {$code}.";
 
         header('Location: /?tab=summary');
         exit;
@@ -554,19 +565,24 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
                         </div>
                     </div>
 
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                        <div class="sm:col-span-2">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
                             <label class="block text-xs font-bold mb-1">Work Email</label>
                             <input type="email" name="email" required placeholder="you@company.co.tz" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
                         </div>
                         <div>
-                            <label class="block text-xs font-bold mb-1">Currency</label>
-                            <select name="currency" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2.5 text-sm font-bold">
-                                <option value="TZS" selected>TZS (Default)</option>
-                                <option value="KES">KES</option>
-                                <option value="USD">USD ($)</option>
-                            </select>
+                            <label class="block text-xs font-bold mb-1">WhatsApp / Phone Number</label>
+                            <input type="tel" name="phone" required placeholder="e.g. +255 7XX XXX XXX" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#29B6F6]">
                         </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold mb-1">Billing Currency</label>
+                        <select name="currency" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1A2232] px-3 py-2.5 text-sm font-bold">
+                            <option value="TZS" selected>TZS (Tanzanian Shilling — Default)</option>
+                            <option value="KES">KES (Kenyan Shilling)</option>
+                            <option value="USD">USD ($)</option>
+                        </select>
                     </div>
 
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -583,6 +599,11 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
                     <button type="submit" class="w-full rounded-xl bg-gradient-to-r from-[#29B6F6] to-[#0288D1] hover:opacity-95 py-3 text-sm font-extrabold text-white shadow-lg shadow-sky-500/20 transition">
                         Create Account &amp; Launch Dashboard
                     </button>
+
+                    <a href="https://wa.me/255757929972?text=JOIN" target="_blank" rel="noopener"
+                       class="block text-center w-full rounded-xl bg-[#25D366]/15 hover:bg-[#25D366]/25 border border-[#25D366]/40 py-2.5 text-xs font-extrabold text-emerald-700 dark:text-emerald-300 transition">
+                        Or Register Directly on WhatsApp (30 Seconds) &rarr;
+                    </a>
                 </form>
 
                 <p class="text-xs text-center text-slate-500 dark:text-slate-400 mt-5">

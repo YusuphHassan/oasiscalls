@@ -16,6 +16,7 @@ require_once __DIR__ . '/landing_page.php';
 require_once __DIR__ . '/targets_redirect.php';
 require_once __DIR__ . '/analytics_reports.php';
 require_once __DIR__ . '/bulk_sms_tz.php';
+require_once __DIR__ . '/customer_lifecycle.php';
 
 use CallsCloudStandalone\PortalEngine;
 
@@ -1083,6 +1084,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         ['tab' => 'sa_accounts', 'label' => 'Client Accounts', 'badge' => null, 'icon' => '<path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/>'],
                         ['tab' => 'sa_users', 'label' => 'Users & Passwords', 'badge' => null, 'icon' => '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/>'],
                         ['tab' => 'sa_plans', 'label' => 'Plans & Pricing', 'badge' => null, 'icon' => '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>'],
+                        ['tab' => 'sa_customers', 'label' => 'Customer Messaging', 'badge' => null, 'icon' => '<path d="M22 2L11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>'],
                         ['tab' => 'sa_gateways', 'label' => 'SMS & WhatsApp APIs', 'badge' => null, 'icon' => '<path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/>'],
                         ['tab' => 'sa_debug', 'label' => 'Debug & Health', 'badge' => $saErr24h > 0 ? $saErr24h : ($saDebugOn ? 'ON' : null), 'badge_danger' => $saErr24h > 0, 'icon' => '<path d="M12 20v-6"/><path d="M8 20v-2a4 4 0 018 0v2"/><path d="M6 12h12"/><path d="M12 4a4 4 0 014 4v4H8V8a4 4 0 014-4z"/><path d="M4 8l4 2"/><path d="M20 8l-4 2"/><path d="M4 16l4-2"/><path d="M20 16l-4-2"/>'],
                     ];
@@ -1177,6 +1179,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         'sa_accounts' => 'Client Accounts',
                         'sa_users' => 'Users & Passwords',
                         'sa_plans' => 'Plans & Pricing',
+                        'sa_customers' => 'Customer Messaging, Trials & Broadcasts',
                         'sa_gateways' => 'SMS & WhatsApp APIs',
                         'sa_debug' => 'Debug & System Health',
                         'analytics' => 'Analytics, Target vs Actual & Insights',

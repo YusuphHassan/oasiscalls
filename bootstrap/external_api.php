@@ -39,6 +39,39 @@ function handleOasisApiRequest(PortalEngine $engine, string $method, string $uri
         exit;
     }
 
+    // 1b. Ghala Incoming WhatsApp Webhook (Self-Registration Bot, HMAC-SHA256 verified)
+    if ($method === 'POST' && $uri === '/api/v1/webhooks/ghala') {
+        if (function_exists('handleOasisGhalaWebhook')) {
+            [$status, $body] = handleOasisGhalaWebhook($engine, $rawBody);
+            http_response_code($status);
+            echo json_encode($body, JSON_UNESCAPED_SLASHES);
+            exit;
+        }
+        http_response_code(501);
+        echo json_encode(['status' => 'error', 'message' => 'Webhook handler unavailable.']);
+        exit;
+    }
+
+    // 1c. Secured Daily Lifecycle Cron Endpoint (Trial Ending / Expired Reminders)
+    if (($method === 'GET' || $method === 'POST') && $uri === '/api/v1/cron/lifecycle') {
+        if (!function_exists('oasisGetLifecycleSettings') || !function_exists('oasisRunTrialReminders')) {
+            http_response_code(501);
+            echo json_encode(['status' => 'error', 'message' => 'Lifecycle module unavailable.']);
+            exit;
+        }
+        $lc = oasisGetLifecycleSettings($engine->pdo);
+        $sentKey = trim((string) ($_GET['key'] ?? $_SERVER['HTTP_X_CRON_KEY'] ?? ''));
+        if ($sentKey === '' || !hash_equals((string) $lc['cron_key'], $sentKey)) {
+            http_response_code(401);
+            echo json_encode(['status' => 'error', 'message' => 'Invalid cron key.']);
+            exit;
+        }
+        $stats = oasisRunTrialReminders($engine);
+        http_response_code(200);
+        echo json_encode(['status' => 'ok', 'ran_at_utc' => gmdate('c'), 'trial_reminders' => $stats], JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
     // 2. Android Agent Pairing Endpoint (Rate-Limited to prevent 6-digit code brute-forcing)
     if ($method === 'POST' && $uri === '/api/v1/agent/pair') {
         if (function_exists('oasisCheckRateLimit')) {

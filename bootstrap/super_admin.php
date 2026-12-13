@@ -29,7 +29,7 @@ function oasisIsSuperAdmin(?array $user): bool
 
 function oasisIsSuperAdminTab(string $tab): bool
 {
-    return in_array($tab, ['sa_overview', 'sa_accounts', 'sa_users', 'sa_plans', 'sa_gateways', 'sa_debug', 'superadmin'], true);
+    return in_array($tab, ['sa_overview', 'sa_accounts', 'sa_users', 'sa_plans', 'sa_customers', 'sa_gateways', 'sa_debug', 'superadmin'], true);
 }
 
 /**
@@ -264,6 +264,11 @@ function handleOasisSuperAdminActions(PortalEngine $engine, array $currentUser, 
     // 7. Platform Messaging Gateways (OasisTech BulkSMS & Ghala WhatsApp API)
     if (str_starts_with($uri, '/superadmin/gateways/') && function_exists('handleOasisSuperAdminGatewayActions')) {
         handleOasisSuperAdminGatewayActions($engine, $currentUser, $method, $uri);
+    }
+
+    // 7b. Customer Lifecycle, Trials, Invoices, Payment Reminders & Holiday Broadcasts
+    if (str_starts_with($uri, '/superadmin/lifecycle/') && function_exists('handleOasisSuperAdminLifecycleActions')) {
+        handleOasisSuperAdminLifecycleActions($engine, $currentUser, $method, $uri);
     }
 
     // 8. Debug Mode & System Health Actions
@@ -948,6 +953,14 @@ function renderOasisSuperAdminSection(PortalEngine $engine, array $currentUser, 
                 <?php endforeach; ?>
             </div>
         </div>
+    <?php elseif ($section === 'sa_customers'): ?>
+        <?php
+        if (function_exists('renderOasisSuperAdminCustomersLifecycleSection')) {
+            renderOasisSuperAdminCustomersLifecycleSection($engine, $plans, $saCsrf);
+        } else {
+            echo '<div class="rounded-xl bg-rose-50 border border-rose-200 p-5 text-xs text-rose-700">Customer lifecycle module is missing.</div>';
+        }
+        ?>
     <?php elseif ($section === 'sa_gateways'): ?>
         <?php
         if (function_exists('renderOasisSuperAdminGatewaysSection')) {
