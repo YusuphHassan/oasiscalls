@@ -328,6 +328,11 @@ class PortalEngine
                 email TEXT,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS whatsapp_free_windows (
+                msisdn TEXT PRIMARY KEY,
+                last_inbound_at TEXT NOT NULL
+            );
         ");
         $this->ensureColumn('sms_automation_settings', 'whatsapp_enabled', 'INTEGER NOT NULL DEFAULT 0');
         $this->ensureColumn('sms_automation_settings', 'sender_id', 'TEXT');

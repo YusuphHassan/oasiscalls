@@ -600,7 +600,12 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
                         Create Account &amp; Launch Dashboard
                     </button>
 
-                    <a href="https://wa.me/255757929972?text=JOIN" target="_blank" rel="noopener"
+                    <?php
+                    $waBotNum = function_exists('oasisGetLifecycleSettings')
+                        ? (oasisGetLifecycleSettings($pdo)['wa_bot_number'] ?? '255757929972')
+                        : '255757929972';
+                    ?>
+                    <a href="https://wa.me/<?= htmlspecialchars($waBotNum) ?>?text=JOIN" target="_blank" rel="noopener"
                        class="block text-center w-full rounded-xl bg-[#25D366]/15 hover:bg-[#25D366]/25 border border-[#25D366]/40 py-2.5 text-xs font-extrabold text-emerald-700 dark:text-emerald-300 transition">
                         Or Register Directly on WhatsApp (30 Seconds) &rarr;
                     </a>

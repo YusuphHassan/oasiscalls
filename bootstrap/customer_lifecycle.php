@@ -34,39 +34,108 @@ function oasisGetLifecycleSettings(PDO $pdo): array
         'auto_welcome_sms' => oasisGetSystemSetting($pdo, 'lifecycle_auto_welcome_sms', '1') === '1',
         'auto_welcome_wa' => oasisGetSystemSetting($pdo, 'lifecycle_auto_welcome_wa', '1') === '1',
         'wa_reg_enabled' => oasisGetSystemSetting($pdo, 'lifecycle_wa_reg_enabled', '1') === '1',
+        'wa_free_window_only' => oasisGetSystemSetting($pdo, 'lifecycle_wa_free_window_only', '1') === '1',
+        'wa_bot_number' => oasisFormatTzMsisdn(oasisGetSystemSetting($pdo, 'lifecycle_wa_bot_number', '255757929972')) ?: '255757929972',
         'ghala_webhook_secret' => oasisGetSystemSetting($pdo, 'lifecycle_ghala_webhook_secret', ''),
         'cron_key' => $cronKey,
         'portal_url' => rtrim(oasisGetSystemSetting($pdo, 'lifecycle_portal_url', 'https://oasiscalls-production.up.railway.app'), '/'),
         'tpl_welcome' => oasisGetSystemSetting(
             $pdo,
             'lifecycle_tpl_welcome',
-            'Karibu {name}! Your Oasis Calls workspace ({company_name}) is ready ({trial_days}-day free trial). Login: {portal_url}/login | Pairing Code: {pairing_code} | Support: +255 659 699 101'
+            'Karibu {name}! Your Oasis Calls workspace ({company_name}) is ready ({trial_days}-day free trial). Login: {portal_url}/login | Pairing Code: {pairing_code} | WhatsApp setup guide: {wa_bot_link}'
         ),
         'tpl_trial_soon' => oasisGetSystemSetting(
             $pdo,
             'lifecycle_tpl_trial_soon',
-            'Hi {name}, your Oasis Calls free trial for {company_name} ends in {days_left} day(s) ({trial_ends_date}). Renew your {plan_name} plan (TZS {amount_tzs}/mo) via: {payment_details}'
+            'Hi {name}, your Oasis Calls free trial for {company_name} ends in {days_left} day(s) ({trial_ends_date}). Renew ({plan_name} TZS {amount_tzs}/mo): {payment_details} | Chat free on WhatsApp: {wa_bot_link}'
         ),
         'tpl_trial_expired' => oasisGetSystemSetting(
             $pdo,
             'lifecycle_tpl_trial_expired',
-            'Hi {name}, your Oasis Calls free trial for {company_name} has ended. Renew your {plan_name} plan (TZS {amount_tzs}/mo) to keep syncing calls & recordings: {payment_details}'
+            'Hi {name}, your Oasis Calls free trial for {company_name} has ended. Renew ({plan_name} TZS {amount_tzs}/mo): {payment_details} | Tap WhatsApp to renew: {wa_bot_link}'
         ),
         'tpl_invoice' => oasisGetSystemSetting(
             $pdo,
             'lifecycle_tpl_invoice',
-            'Oasis Calls Invoice #{invoice_number} for {company_name}: {plan_name} Plan - TZS {amount_tzs} (Due: {due_date}). Pay via: {payment_details}'
+            'Oasis Calls Invoice #{invoice_number} for {company_name}: {plan_name} Plan - TZS {amount_tzs} (Due: {due_date}). Pay via: {payment_details} | Get invoice on WhatsApp: {wa_bot_link}'
         ),
         'tpl_payment_reminder' => oasisGetSystemSetting(
             $pdo,
             'lifecycle_tpl_payment_reminder',
-            'Payment Reminder for {company_name}: Your Oasis Calls {plan_name} renewal (TZS {amount_tzs}) is due. Pay via: {payment_details}'
+            'Payment Reminder for {company_name}: Oasis Calls {plan_name} renewal (TZS {amount_tzs}) is due. Pay via: {payment_details} | WhatsApp: {wa_bot_link}'
         ),
         'wa_tpl_welcome' => oasisGetSystemSetting($pdo, 'lifecycle_wa_tpl_welcome', ''),
         'wa_tpl_trial' => oasisGetSystemSetting($pdo, 'lifecycle_wa_tpl_trial', ''),
         'wa_tpl_invoice' => oasisGetSystemSetting($pdo, 'lifecycle_wa_tpl_invoice', ''),
         'wa_tpl_lang' => oasisGetSystemSetting($pdo, 'lifecycle_wa_tpl_lang', 'en_US'),
     ];
+}
+
+function oasisRecordInboundWhatsAppWindow(PDO $pdo, string $msisdn): void
+{
+    $clean = oasisFormatTzMsisdn($msisdn);
+    if ($clean === '') {
+        return;
+    }
+    try {
+        $pdo->prepare("
+            INSERT INTO whatsapp_free_windows (msisdn, last_inbound_at)
+            VALUES (?, ?)
+            ON CONFLICT(msisdn) DO UPDATE SET last_inbound_at = excluded.last_inbound_at
+        ")->execute([$clean, gmdate('Y-m-d H:i:s')]);
+    } catch (\Throwable $ignored) {
+    }
+}
+
+/**
+ * Returns true if the customer initiated a WhatsApp message within the last 23h 50m (FREE Meta service window!).
+ */
+function oasisHasFreeWhatsAppWindow(PDO $pdo, string $msisdn): bool
+{
+    $clean = oasisFormatTzMsisdn($msisdn);
+    if ($clean === '') {
+        return false;
+    }
+    try {
+        $stmt = $pdo->prepare("SELECT last_inbound_at FROM whatsapp_free_windows WHERE msisdn = ? LIMIT 1");
+        $stmt->execute([$clean]);
+        $lastAt = (string) ($stmt->fetchColumn() ?: '');
+        if ($lastAt === '') {
+            return false;
+        }
+        $ts = strtotime($lastAt . ' UTC');
+        return $ts !== false && (time() - $ts) < 85800; // 23h 50m safety margin inside Meta's free 24h window
+    } catch (\Throwable $e) {
+        return false;
+    }
+}
+
+function oasisBuildWaInitiationLink(PDO $pdo, string $keyword = 'MENU'): string
+{
+    $lc = oasisGetLifecycleSettings($pdo);
+    return 'https://wa.me/' . $lc['wa_bot_number'] . '?text=' . rawurlencode($keyword);
+}
+
+function oasisFindTenantByPhone(PDO $pdo, string $msisdn): ?array
+{
+    $tail9 = strlen($msisdn) >= 9 ? substr($msisdn, -9) : $msisdn;
+    if (strlen($tail9) < 7) {
+        return null;
+    }
+    $uStmt = $pdo->prepare("
+        SELECT u.id AS user_id, u.name AS owner_name, u.email AS owner_email, u.phone AS owner_phone,
+               t.*
+        FROM portal_users u
+        JOIN tenants t ON t.id = u.tenant_id
+        WHERE REPLACE(REPLACE(REPLACE(COALESCE(u.phone, ''), '+', ''), ' ', ''), '-', '') LIKE ?
+           OR REPLACE(REPLACE(REPLACE(COALESCE(t.business_phone, ''), '+', ''), ' ', ''), '-', '') LIKE ?
+        ORDER BY u.id DESC
+        LIMIT 1
+    ");
+    $like = '%' . $tail9;
+    $uStmt->execute([$like, $like]);
+    $row = $uStmt->fetch();
+    return is_array($row) ? $row : null;
 }
 
 function oasisRenderLifecycleMessage(string $template, array $vars): string
@@ -172,44 +241,53 @@ function oasisDispatchCustomerLifecycleMessage(
         ]);
     }
 
-    // 2. Ghala WhatsApp API
+    // 2. Ghala WhatsApp API (Respects "Free 24h Window Only" to guarantee $0 Meta/Facebook billing!)
     if (($chUpper === 'WHATSAPP' || $chUpper === 'BOTH') && $gw['ghala']['enabled'] && trim($gw['ghala']['access_token']) !== '') {
-        $result['wa_attempted'] = true;
-        $ref = 'oas-lc-wa-' . bin2hex(random_bytes(8));
-        $waCfg = $gw['ghala'];
-        if ($forceWaTextMode) {
-            $waCfg['message_mode'] = 'text';
-            $waCfg['template_name'] = '';
-        } elseif (trim($waTemplateName) !== '') {
-            $waCfg['message_mode'] = 'template';
-            $waCfg['template_name'] = trim($waTemplateName);
-            $waCfg['template_language'] = trim($waTemplateLang) ?: 'en_US';
-            $waCfg['template_params'] = ''; // safe default unless template uses params
-        } else {
-            // Fall back to text mode when no specific lifecycle template name is set
-            $waCfg['message_mode'] = 'text';
-            $waCfg['template_name'] = '';
-        }
+        $lc = oasisGetLifecycleSettings($pdo);
+        $inFreeWindow = $forceWaTextMode || oasisHasFreeWhatsAppWindow($pdo, $msisdn);
 
-        $res = $waTransport
-            ? $waTransport($waCfg, $phone, $messageText, $waTemplateVars, $ref)
-            : oasisSendGhalaWhatsApp($waCfg, $phone, $messageText, $waTemplateVars, $ref);
-        $ok = !empty($res['ok']);
-        $result['wa_ok'] = $ok;
-        if (!$ok) {
-            $result['errors'][] = 'WhatsApp: ' . ($res['error'] ?? 'Failed');
+        if ($lc['wa_free_window_only'] && !$inFreeWindow) {
+            // Skip paid Meta outbound template completely so Facebook never bills the account!
+            $result['wa_skipped_free_only'] = true;
+            $result['errors'][] = 'WhatsApp skipped (Free 24h Window Only is ON — customer must initiate WhatsApp first; SMS sent with WhatsApp link).';
+        } else {
+            $result['wa_attempted'] = true;
+            $ref = 'oas-lc-wa-' . bin2hex(random_bytes(8));
+            $waCfg = $gw['ghala'];
+            if ($forceWaTextMode || $inFreeWindow) {
+                // Inside customer-initiated 24h window -> send FREE text reply ($0.00 Meta fee!)
+                $waCfg['message_mode'] = 'text';
+                $waCfg['template_name'] = '';
+            } elseif (trim($waTemplateName) !== '') {
+                $waCfg['message_mode'] = 'template';
+                $waCfg['template_name'] = trim($waTemplateName);
+                $waCfg['template_language'] = trim($waTemplateLang) ?: 'en_US';
+                $waCfg['template_params'] = '';
+            } else {
+                $waCfg['message_mode'] = 'text';
+                $waCfg['template_name'] = '';
+            }
+
+            $res = $waTransport
+                ? $waTransport($waCfg, $phone, $messageText, $waTemplateVars, $ref)
+                : oasisSendGhalaWhatsApp($waCfg, $phone, $messageText, $waTemplateVars, $ref);
+            $ok = !empty($res['ok']);
+            $result['wa_ok'] = $ok;
+            if (!$ok) {
+                $result['errors'][] = 'WhatsApp: ' . ($res['error'] ?? 'Failed');
+            }
+            $senderLabel = ($waCfg['message_mode'] === 'template' && $waCfg['template_name'] !== '') ? $waCfg['template_name'] : 'Ghala WA (Free 24h)';
+            $pdo->prepare("
+                INSERT INTO sms_followup_logs (
+                    tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
+                    message_text, sender_id, reference, status, http_status, response_snippet, created_at
+                ) VALUES (?, NULL, NULL, 'WHATSAPP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ")->execute([
+                $tenantId, $phone, $msisdn, $triggerType, mb_substr($messageText, 0, 500), $senderLabel, $ref,
+                $ok ? 'SENT' : 'FAILED', (int) ($res['http_status'] ?? 0),
+                substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $nowIso,
+            ]);
         }
-        $senderLabel = ($waCfg['message_mode'] === 'template' && $waCfg['template_name'] !== '') ? $waCfg['template_name'] : 'Ghala WA';
-        $pdo->prepare("
-            INSERT INTO sms_followup_logs (
-                tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
-                message_text, sender_id, reference, status, http_status, response_snippet, created_at
-            ) VALUES (?, NULL, NULL, 'WHATSAPP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ")->execute([
-            $tenantId, $phone, $msisdn, $triggerType, mb_substr($messageText, 0, 500), $senderLabel, $ref,
-            $ok ? 'SENT' : 'FAILED', (int) ($res['http_status'] ?? 0),
-            substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $nowIso,
-        ]);
     }
 
     return $result;
@@ -246,6 +324,7 @@ function oasisSendCustomerWelcome(
         'portal_url' => $lc['portal_url'],
         'pairing_code' => $pairingCode,
         'payment_details' => $lc['payment_details'],
+        'wa_bot_link' => oasisBuildWaInitiationLink($pdo, 'CODE'),
     ]);
 
     return oasisDispatchCustomerLifecycleMessage(
@@ -320,6 +399,7 @@ function oasisRunTrialReminders(
                 'trial_ends_date' => gmdate('Y-m-d', $endTs),
                 'days_left' => '0',
                 'payment_details' => $lc['payment_details'],
+                'wa_bot_link' => oasisBuildWaInitiationLink($pdo, 'INVOICE'),
             ]);
             $res = oasisDispatchCustomerLifecycleMessage(
                 $pdo, $tid, $contact['phone'], $msg, 'TRIAL_EXPIRED', 'BOTH',
@@ -344,6 +424,7 @@ function oasisRunTrialReminders(
                 'trial_ends_date' => gmdate('Y-m-d', $endTs),
                 'days_left' => (string) $daysLeft,
                 'payment_details' => $lc['payment_details'],
+                'wa_bot_link' => oasisBuildWaInitiationLink($pdo, 'STATUS'),
             ]);
             $res = oasisDispatchCustomerLifecycleMessage(
                 $pdo, $tid, $contact['phone'], $msg, 'TRIAL_ENDING_SOON', 'BOTH',
@@ -414,6 +495,7 @@ function oasisSendCustomerInvoiceOrReminder(
             'amount_tzs' => number_format($amountLocal),
             'due_date' => $due,
             'payment_details' => $lc['payment_details'],
+            'wa_bot_link' => oasisBuildWaInitiationLink($pdo, 'INVOICE'),
         ]);
         $trigger = 'CUSTOMER_INVOICE';
     } else {
@@ -426,6 +508,7 @@ function oasisSendCustomerInvoiceOrReminder(
             'amount_tzs' => number_format($amountLocal),
             'due_date' => $due,
             'payment_details' => $lc['payment_details'],
+            'wa_bot_link' => oasisBuildWaInitiationLink($pdo, 'INVOICE'),
         ]);
         $trigger = 'PAYMENT_REMINDER';
     }
@@ -593,16 +676,82 @@ function handleOasisGhalaWebhook(
     $nowIso = gmdate('Y-m-d H:i:s');
     $upper = strtoupper(trim($textRaw));
 
+    // Customer initiated WhatsApp -> record FREE 24-hour Meta service window immediately ($0 billing!)
+    oasisRecordInboundWhatsAppWindow($pdo, $msisdn);
+
     $sStmt = $pdo->prepare("SELECT * FROM whatsapp_onboarding_sessions WHERE msisdn = ? LIMIT 1");
     $sStmt->execute([$msisdn]);
     $session = $sStmt->fetch() ?: null;
 
     $reply = null;
     $createdAccount = null;
+    $replyTenantId = 1;
 
     if (in_array($upper, ['CANCEL', 'STOP', 'RESET'], true)) {
         $pdo->prepare("DELETE FROM whatsapp_onboarding_sessions WHERE msisdn = ?")->execute([$msisdn]);
-        $reply = 'Registration cancelled. Text JOIN or SAJILI anytime to create your Oasis Calls account.';
+        $reply = 'Cancelled. Reply JOIN (create account), CODE (pairing code), STATUS (trial/plan), or INVOICE (billing & payment details) anytime.';
+    } elseif (!$session && preg_match('/^(CODE|PAIR|ACTIVATE|WELCOME)\b/i', $textRaw)) {
+        $acct = oasisFindTenantByPhone($pdo, $msisdn);
+        if ($acct) {
+            $replyTenantId = (int) $acct['id'];
+            $pStmt = $pdo->prepare("SELECT pairing_code FROM agents WHERE tenant_id = ? ORDER BY id ASC LIMIT 1");
+            $pStmt->execute([$replyTenantId]);
+            $pCode = (string) ($pStmt->fetchColumn() ?: 'See portal');
+            $reply = "Karibu {$acct['owner_name']}! Here are your Oasis Calls details for *{$acct['name']}*:\n\n"
+                . "Portal: {$lc['portal_url']}/login\n"
+                . "Email: {$acct['owner_email']}\n"
+                . "6-Digit Android Pairing Code: *{$pCode}*\n\n"
+                . "Reply STATUS for trial/plan info or INVOICE for payment details.";
+        } else {
+            $reply = "We couldn't find an account linked to this WhatsApp number yet. Reply *JOIN* to create your {$lc['trial_days']}-day Free Trial account in 30 seconds!";
+        }
+    } elseif (!$session && preg_match('/^(STATUS|TRIAL|PLAN)\b/i', $textRaw)) {
+        $acct = oasisFindTenantByPhone($pdo, $msisdn);
+        if ($acct) {
+            $replyTenantId = (int) $acct['id'];
+            $plans = $engine->getActiveSubscriptionPlans();
+            $pCode = strtolower((string) ($acct['plan_code'] ?? 'starter'));
+            $pInfo = $plans[$pCode] ?? ['name' => ucfirst($pCode), 'monthly_tzs' => 35000];
+            $bStatus = strtoupper((string) ($acct['billing_status'] ?: 'TRIAL'));
+            $dateLine = $bStatus === 'ACTIVE'
+                ? ('Next Billing: ' . (substr((string) ($acct['next_billing_at'] ?: '—'), 0, 10)))
+                : ('Free Trial Ends: ' . (substr((string) ($acct['trial_ends_at'] ?: 'Not set'), 0, 10)));
+            $phCnt = (int) ($pdo->query("SELECT COUNT(*) FROM agents WHERE tenant_id = {$replyTenantId} AND device_uuid IS NOT NULL AND device_uuid != ''")->fetchColumn() ?: 0);
+            $reply = "*{$acct['name']} — Account Status*\n"
+                . "Plan: {$pInfo['name']} (TZS " . number_format((float) ($pInfo['monthly_tzs'] ?? 0)) . "/mo)\n"
+                . "Status: {$bStatus}\n"
+                . "{$dateLine}\n"
+                . "Connected Phones: {$phCnt}\n\n"
+                . "Reply *INVOICE* for payment details or *CODE* for your pairing code.";
+        } else {
+            $reply = "No Oasis Calls workspace is linked to this WhatsApp number yet. Reply *JOIN* to register in 30 seconds!";
+        }
+    } elseif (!$session && preg_match('/^(INVOICE|PAY|LIPA|BILL|RENEW)\b/i', $textRaw)) {
+        $acct = oasisFindTenantByPhone($pdo, $msisdn);
+        if ($acct) {
+            $replyTenantId = (int) $acct['id'];
+            $plans = $engine->getActiveSubscriptionPlans();
+            $pCode = strtolower((string) ($acct['plan_code'] ?? 'starter'));
+            $pInfo = $plans[$pCode] ?? ['name' => ucfirst($pCode), 'monthly_tzs' => 35000];
+            $invStmt = $pdo->prepare("SELECT invoice_number, amount_local, status, issued_at FROM subscription_invoices WHERE tenant_id = ? ORDER BY id DESC LIMIT 1");
+            $invStmt->execute([$replyTenantId]);
+            $lastInv = $invStmt->fetch();
+            $amt = is_array($lastInv) && (float) $lastInv['amount_local'] > 0 ? (float) $lastInv['amount_local'] : (float) ($pInfo['monthly_tzs'] ?? 35000);
+            $invLine = is_array($lastInv) ? ("Latest Invoice: #{$lastInv['invoice_number']} ({$lastInv['status']})\n") : '';
+            $reply = "*{$acct['name']} — Billing & Payment*\n"
+                . $invLine
+                . "Plan: {$pInfo['name']} — TZS " . number_format($amt) . "/mo\n"
+                . "Pay via: {$lc['payment_details']}\n\n"
+                . "After paying, reply here with your payment confirmation SMS and we will activate your account immediately!";
+        } else {
+            $reply = "No account found for this WhatsApp number. Reply *JOIN* to start your {$lc['trial_days']}-day Free Trial!";
+        }
+    } elseif (!$session && preg_match('/^(MENU|HELP|MSAADA)\b/i', $textRaw)) {
+        $reply = "*Oasis Calls WhatsApp Self-Service (Free)*\n"
+            . "• Reply *JOIN* or *SAJILI* — Create a {$lc['trial_days']}-day Free Trial account\n"
+            . "• Reply *CODE* — Get your 6-digit Android Pairing Code\n"
+            . "• Reply *STATUS* — Check your trial / subscription status\n"
+            . "• Reply *INVOICE* — View your TZS plan fee & Lipa Namba payment details";
     } elseif (!$session) {
         if (preg_match('/^(JOIN|START|REGISTER|SIGNUP|SAJILI|JIUNGE|DEMO|HI|HELLO|HABARI)\b/i', $textRaw)) {
             $pdo->prepare("
@@ -703,10 +852,10 @@ function handleOasisGhalaWebhook(
     }
 
     if ($reply !== null) {
-        $replyTenantId = (int) ($createdAccount['tenant_id'] ?? 1);
+        $finalTenantId = (int) ($createdAccount['tenant_id'] ?? $replyTenantId);
         oasisDispatchCustomerLifecycleMessage(
             $pdo,
-            $replyTenantId,
+            $finalTenantId,
             '+' . $msisdn,
             $reply,
             'WA_REGISTRATION_BOT',
@@ -747,6 +896,8 @@ function handleOasisSuperAdminLifecycleActions(PortalEngine $engine, array $curr
         $autoSms = !empty($_POST['auto_welcome_sms']) ? '1' : '0';
         $autoWa = !empty($_POST['auto_welcome_wa']) ? '1' : '0';
         $waReg = !empty($_POST['wa_reg_enabled']) ? '1' : '0';
+        $waFreeOnly = !empty($_POST['wa_free_window_only']) ? '1' : '0';
+        $waBotNum = oasisFormatTzMsisdn((string) ($_POST['wa_bot_number'] ?? '')) ?: '255757929972';
         $newSecret = trim((string) ($_POST['ghala_webhook_secret'] ?? ''));
         $webhookSecret = $newSecret !== '' ? $newSecret : $lc['ghala_webhook_secret'];
 
@@ -757,6 +908,8 @@ function handleOasisSuperAdminLifecycleActions(PortalEngine $engine, array $curr
         oasisSetSystemSetting($pdo, 'lifecycle_auto_welcome_sms', $autoSms);
         oasisSetSystemSetting($pdo, 'lifecycle_auto_welcome_wa', $autoWa);
         oasisSetSystemSetting($pdo, 'lifecycle_wa_reg_enabled', $waReg);
+        oasisSetSystemSetting($pdo, 'lifecycle_wa_free_window_only', $waFreeOnly);
+        oasisSetSystemSetting($pdo, 'lifecycle_wa_bot_number', $waBotNum);
         oasisSetSystemSetting($pdo, 'lifecycle_ghala_webhook_secret', $webhookSecret);
 
         foreach (['tpl_welcome', 'tpl_trial_soon', 'tpl_trial_expired', 'tpl_invoice', 'tpl_payment_reminder', 'wa_tpl_welcome', 'wa_tpl_trial', 'wa_tpl_invoice', 'wa_tpl_lang'] as $field) {
@@ -903,19 +1056,30 @@ function renderOasisSuperAdminCustomersLifecycleSection(PortalEngine $engine, ar
                                   placeholder="e.g. M-Pesa Lipa Namba: 5544332 (Oasis Technologies) or CRDB Acc: ..."><?= htmlspecialchars($lc['payment_details']) ?></textarea>
                     </div>
 
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        <label class="flex items-start gap-2 p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-300/70 dark:border-emerald-500/30 cursor-pointer sm:col-span-2">
+                            <input type="checkbox" name="wa_free_window_only" value="1" <?= $lc['wa_free_window_only'] ? 'checked' : '' ?> class="mt-0.5 w-4 h-4 accent-[#25D366]">
+                            <span>
+                                <strong class="block text-emerald-800 dark:text-emerald-300">Free 24h Window Only (Zero Facebook/Meta Billing)</strong>
+                                <span class="text-[11px] text-[#3C4043] dark:text-slate-300">Never send paid Meta outbound templates. Only send FREE WhatsApp replies after a customer messages you first (outside 24h, sends Oasis BulkSMS with a 1-tap WhatsApp link so the customer initiates!).</span>
+                            </span>
+                        </label>
                         <label class="flex items-center gap-2 p-2.5 rounded-lg bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] cursor-pointer">
                             <input type="checkbox" name="auto_welcome_sms" value="1" <?= $lc['auto_welcome_sms'] ? 'checked' : '' ?> class="w-4 h-4 accent-[#1A73E8]">
                             <span class="font-semibold">Auto Welcome SMS</span>
                         </label>
                         <label class="flex items-center gap-2 p-2.5 rounded-lg bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] cursor-pointer">
                             <input type="checkbox" name="auto_welcome_wa" value="1" <?= $lc['auto_welcome_wa'] ? 'checked' : '' ?> class="w-4 h-4 accent-[#25D366]">
-                            <span class="font-semibold">Auto Welcome WA</span>
+                            <span class="font-semibold">Auto Welcome WA (Free 24h)</span>
                         </label>
                         <label class="flex items-center gap-2 p-2.5 rounded-lg bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] cursor-pointer">
                             <input type="checkbox" name="wa_reg_enabled" value="1" <?= $lc['wa_reg_enabled'] ? 'checked' : '' ?> class="w-4 h-4 accent-[#25D366]">
-                            <span class="font-semibold">WhatsApp Signup Bot</span>
+                            <span class="font-semibold">WhatsApp Self-Service Bot</span>
                         </label>
+                        <div>
+                            <input type="text" name="wa_bot_number" value="<?= htmlspecialchars($lc['wa_bot_number']) ?>" placeholder="Ghala WA # (e.g. 255757929972)"
+                                   class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-2.5 py-2 text-xs font-mono" title="Your Ghala WhatsApp Business Number">
+                        </div>
                     </div>
 
                     <!-- Ghala Webhook & Daily Cron Info -->
@@ -1047,11 +1211,17 @@ function renderOasisSuperAdminCustomersLifecycleSection(PortalEngine $engine, ar
                     </button>
                 </form>
 
-                <div class="rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 p-3.5 text-xs space-y-1">
-                    <p class="font-bold text-emerald-700 dark:text-emerald-300">How Customers Register on WhatsApp</p>
+                <div class="rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 p-3.5 text-xs space-y-1.5">
+                    <p class="font-bold text-emerald-700 dark:text-emerald-300">Zero-Meta-Billing Customer-Initiated WhatsApp Links</p>
                     <p class="text-[11px] text-[#3C4043] dark:text-slate-300">
-                        Share a link to your Ghala number: <code>https://wa.me/255757929972?text=JOIN</code>. When a prospect sends <strong>JOIN</strong> or <strong>SAJILI</strong>, your bot collects their Name, Company, and Email in 3 quick replies, creates their <?= (int) $lc['trial_days'] ?>-day trial account automatically, and replies with their login + 6-digit pairing code!
+                        Share these links anywhere (Instagram, website, Bulk SMS) so the <strong>customer texts you first</strong> — opening a <strong>100% FREE 24-hour WhatsApp window</strong>:
                     </p>
+                    <ul class="text-[11px] font-mono text-[#202124] dark:text-slate-200 space-y-0.5">
+                        <li>• Register: <code>https://wa.me/<?= htmlspecialchars($lc['wa_bot_number']) ?>?text=JOIN</code></li>
+                        <li>• Pairing Code: <code>https://wa.me/<?= htmlspecialchars($lc['wa_bot_number']) ?>?text=CODE</code></li>
+                        <li>• Trial Status: <code>https://wa.me/<?= htmlspecialchars($lc['wa_bot_number']) ?>?text=STATUS</code></li>
+                        <li>• Invoice &amp; Pay: <code>https://wa.me/<?= htmlspecialchars($lc['wa_bot_number']) ?>?text=INVOICE</code></li>
+                    </ul>
                 </div>
             </div>
         </div>

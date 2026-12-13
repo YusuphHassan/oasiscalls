@@ -615,48 +615,61 @@ function oasisProcessCallAutoFollowUps(
             }
         }
 
-        // 3. Dispatch via Ghala WhatsApp API
+        // 3. Dispatch via Ghala WhatsApp API (Respects Super Admin "Free 24h Window Only" guard when using platform Ghala key)
         if ($waActive && $dispatchesThisBatch < 10) {
-            $cdWa = $pdo->prepare("
-                SELECT 1 FROM sms_followup_logs
-                WHERE tenant_id = ? AND msisdn = ? AND channel = 'WHATSAPP' AND status = 'SENT' AND created_at >= ?
-                LIMIT 1
-            ");
-            $cdWa->execute([$tenantId, $msisdn, $cooldownCutoffIso]);
-            if ($cdWa->fetchColumn()) {
+            $usingPlatformWa = trim((string) ($tenantCfg['whatsapp_access_token'] ?? '')) === '';
+            $freeOnlyGuard = $usingPlatformWa && oasisGetSystemSetting($pdo, 'lifecycle_wa_free_window_only', '1') === '1';
+            $hasFreeWin = function_exists('oasisHasFreeWhatsAppWindow') && oasisHasFreeWhatsAppWindow($pdo, $msisdn);
+
+            if ($freeOnlyGuard && !$hasFreeWin) {
                 $summary['skipped_cooldown']++;
             } else {
-                $ref = 'oas-wa-' . bin2hex(random_bytes(10));
-                $res = $waTransport
-                    ? $waTransport($gw['ghala'], $clientPhone, $msgText, $vars, $ref)
-                    : oasisSendGhalaWhatsApp($gw['ghala'], $clientPhone, $msgText, $vars, $ref);
-                $status = !empty($res['ok']) ? 'SENT' : 'FAILED';
-                $label = ($gw['ghala']['message_mode'] === 'template' && $gw['ghala']['template_name'] !== '')
-                    ? ('[Template: ' . $gw['ghala']['template_name'] . '] ' . $msgText)
-                    : $msgText;
-                $waSenderLabel = $gw['ghala']['phone_number_id'] !== ''
-                    ? ('WA #' . substr($gw['ghala']['phone_number_id'], -6))
-                    : ($gw['ghala']['template_name'] !== '' ? $gw['ghala']['template_name'] : 'Ghala WA');
-                $pdo->prepare("
-                    INSERT INTO sms_followup_logs (
-                        tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
-                        message_text, sender_id, reference, status, http_status, response_snippet, created_at
-                    ) VALUES (?, ?, ?, 'WHATSAPP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ")->execute([
-                    $tenantId, $agentId ?: null, (int) ($call['call_log_id'] ?? 0) ?: null,
-                    $clientPhone, $msisdn, $triggerType, mb_substr($label, 0, 500), mb_substr($waSenderLabel, 0, 40), $ref,
-                    $status, (int) ($res['http_status'] ?? 0),
-                    substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $nowIso,
-                ]);
-                if (function_exists('oasisDebugLog')) {
-                    oasisDebugLog($pdo, $status === 'SENT' ? 'API' : 'ERROR', 'ghala_whatsapp', "Ghala WhatsApp {$status} to {$msisdn} ({$triggerType})", ['http_status' => $res['http_status'] ?? 0, 'ref' => $ref], $tenantId);
-                }
-                if ($status === 'SENT') {
-                    $summary['whatsapp_sent']++;
+                $cdWa = $pdo->prepare("
+                    SELECT 1 FROM sms_followup_logs
+                    WHERE tenant_id = ? AND msisdn = ? AND channel = 'WHATSAPP' AND status = 'SENT' AND created_at >= ?
+                    LIMIT 1
+                ");
+                $cdWa->execute([$tenantId, $msisdn, $cooldownCutoffIso]);
+                if ($cdWa->fetchColumn()) {
+                    $summary['skipped_cooldown']++;
                 } else {
-                    $summary['whatsapp_failed']++;
+                    $ref = 'oas-wa-' . bin2hex(random_bytes(10));
+                    $waSendCfg = $gw['ghala'];
+                    if ($hasFreeWin) {
+                        $waSendCfg['message_mode'] = 'text';
+                        $waSendCfg['template_name'] = '';
+                    }
+                    $res = $waTransport
+                        ? $waTransport($waSendCfg, $clientPhone, $msgText, $vars, $ref)
+                        : oasisSendGhalaWhatsApp($waSendCfg, $clientPhone, $msgText, $vars, $ref);
+                    $status = !empty($res['ok']) ? 'SENT' : 'FAILED';
+                    $label = ($waSendCfg['message_mode'] === 'template' && $waSendCfg['template_name'] !== '')
+                        ? ('[Template: ' . $waSendCfg['template_name'] . '] ' . $msgText)
+                        : $msgText;
+                    $waSenderLabel = $waSendCfg['phone_number_id'] !== ''
+                        ? ('WA #' . substr($waSendCfg['phone_number_id'], -6))
+                        : ($waSendCfg['template_name'] !== '' ? $waSendCfg['template_name'] : 'Ghala WA (Free 24h)');
+                    $pdo->prepare("
+                        INSERT INTO sms_followup_logs (
+                            tenant_id, agent_id, call_log_id, channel, client_phone, msisdn, trigger_type,
+                            message_text, sender_id, reference, status, http_status, response_snippet, created_at
+                        ) VALUES (?, ?, ?, 'WHATSAPP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ")->execute([
+                        $tenantId, $agentId ?: null, (int) ($call['call_log_id'] ?? 0) ?: null,
+                        $clientPhone, $msisdn, $triggerType, mb_substr($label, 0, 500), mb_substr($waSenderLabel, 0, 40), $ref,
+                        $status, (int) ($res['http_status'] ?? 0),
+                        substr((string) ($res['error'] ?? $res['response'] ?? ''), 0, 400), $nowIso,
+                    ]);
+                    if (function_exists('oasisDebugLog')) {
+                        oasisDebugLog($pdo, $status === 'SENT' ? 'API' : 'ERROR', 'ghala_whatsapp', "Ghala WhatsApp {$status} to {$msisdn} ({$triggerType})", ['http_status' => $res['http_status'] ?? 0, 'ref' => $ref], $tenantId);
+                    }
+                    if ($status === 'SENT') {
+                        $summary['whatsapp_sent']++;
+                    } else {
+                        $summary['whatsapp_failed']++;
+                    }
+                    $dispatchesThisBatch++;
                 }
-                $dispatchesThisBatch++;
             }
         }
     }
