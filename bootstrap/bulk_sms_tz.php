@@ -92,7 +92,7 @@ function oasisGetPlatformGatewayConfig(PDO $pdo): array
             'message_mode' => oasisGetSystemSetting($pdo, 'gateway_ghala_message_mode', 'template'), // 'template' | 'text'
             'template_name' => oasisGetSystemSetting($pdo, 'gateway_ghala_template_name', ''),
             'template_language' => oasisGetSystemSetting($pdo, 'gateway_ghala_template_language', 'en_US'),
-            'template_params' => oasisGetSystemSetting($pdo, 'gateway_ghala_template_params', '{client_name},{company_name},{company_phone}'),
+            'template_params' => oasisGetSystemSetting($pdo, 'gateway_ghala_template_params', ''),
         ],
     ];
 }
@@ -1082,7 +1082,7 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
                     </form>
                 </div>
 
-                <form method="POST" action="/superadmin/gateways/save-bulksms" class="space-y-3.5">
+                <form method="POST" action="/superadmin/gateways/save-bulksms" autocomplete="off" class="space-y-3.5">
                     <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
                     <label class="flex items-center gap-2.5 p-3 rounded-lg bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] cursor-pointer">
                         <input type="checkbox" name="enabled" value="1" <?= $gw['bulksms']['enabled'] ? 'checked' : '' ?> class="w-4 h-4 accent-[#1A73E8]">
@@ -1100,7 +1100,7 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
                             API Key (Bearer Token)
                             <?php if ($hasBulkKey): ?><span class="text-[10px] text-emerald-600 dark:text-emerald-400 ml-1">Saved ✓ (masked)</span><?php endif; ?>
                         </label>
-                        <input type="password" name="api_key" value="" placeholder="<?= $hasBulkKey ? 'Leave blank to keep saved API key' : 'Paste API Key from bulksms.oasistech.co.tz' ?>"
+                        <input type="password" name="api_key" value="" autocomplete="new-password" data-lpignore="true" placeholder="<?= $hasBulkKey ? 'Leave blank to keep saved API key' : 'Paste API Key from bulksms.oasistech.co.tz' ?>"
                                class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
                     </div>
 
@@ -1151,7 +1151,7 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
                     </form>
                 </div>
 
-                <form method="POST" action="/superadmin/gateways/save-ghala" class="space-y-3.5">
+                <form method="POST" action="/superadmin/gateways/save-ghala" autocomplete="off" class="space-y-3.5">
                     <input type="hidden" name="_csrf" value="<?= htmlspecialchars($csrfToken) ?>">
                     <label class="flex items-center gap-2.5 p-3 rounded-lg bg-[#F8F9FA] dark:bg-[#13161B] border border-[#E8EAED] dark:border-[#2D333E] cursor-pointer">
                         <input type="checkbox" name="enabled" value="1" <?= $gw['ghala']['enabled'] ? 'checked' : '' ?> class="w-4 h-4 accent-[#25D366]">
@@ -1166,7 +1166,7 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
                         </div>
                         <div>
                             <label class="block text-xs font-semibold mb-1 text-[#3C4043] dark:text-slate-300">X-Phone-Number-Id (Optional)</label>
-                            <input type="text" name="phone_number_id" value="<?= htmlspecialchars($gw['ghala']['phone_number_id']) ?>" placeholder="Only if multi-number WABA"
+                            <input type="text" name="phone_number_id" value="<?= htmlspecialchars($gw['ghala']['phone_number_id']) ?>" autocomplete="off" data-lpignore="true" placeholder="Only if multi-number WABA"
                                    class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
                         </div>
                     </div>
@@ -1176,7 +1176,7 @@ function renderOasisSuperAdminGatewaysSection(PortalEngine $engine, string $csrf
                             WhatsApp Access Token (Developer &rarr; Credentials)
                             <?php if ($hasGhalaTok): ?><span class="text-[10px] text-emerald-600 dark:text-emerald-400 ml-1">Saved ✓ (masked)</span><?php endif; ?>
                         </label>
-                        <input type="password" name="access_token" value="" placeholder="<?= $hasGhalaTok ? 'Leave blank to keep saved Ghala token' : 'Paste Ghala WhatsApp Access Token' ?>"
+                        <input type="password" name="access_token" value="" autocomplete="new-password" data-lpignore="true" placeholder="<?= $hasGhalaTok ? 'Leave blank to keep saved Ghala token' : 'Paste Ghala WhatsApp Access Token' ?>"
                                class="w-full rounded-lg border border-[#DADCE0] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] px-3 py-2 text-xs font-mono">
                     </div>
 
@@ -1482,7 +1482,7 @@ function renderOasisBulkSmsSection(PDO $pdo, array $tenant, string $csrfToken): 
                                     Own Ghala Access Token (Optional)
                                     <?php if ($hasClientWaToken): ?><span class="text-[10px] text-emerald-500 ml-1">Saved ✓</span><?php endif; ?>
                                 </label>
-                                <input type="password" name="whatsapp_access_token" value=""
+                                <input type="password" name="whatsapp_access_token" value="" autocomplete="new-password" data-lpignore="true"
                                        placeholder="<?= $hasClientWaToken ? 'Leave blank to keep saved token' : 'Blank = use platform WhatsApp' ?>"
                                        class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 text-xs font-mono">
                             </div>
