@@ -115,10 +115,38 @@ if ($method === 'GET' && preg_match('#^/recordings/(\d+)$#', $uri, $recMatch)) {
                 'aac' => 'audio/aac',
                 default => 'audio/mp4',
             };
+            $fileSize = (int) filesize($filePath);
+            $isDownload = (($_GET['download'] ?? '') === '1');
             header('Content-Type: ' . $audioMime);
-            header('Content-Length: ' . filesize($filePath));
-            header('Content-Disposition: inline; filename="oasis_call_' . $callRecId . '.' . $ext . '"');
+            header('Accept-Ranges: bytes');
+            header('Content-Disposition: ' . ($isDownload ? 'attachment' : 'inline') . '; filename="oasis_call_' . $callRecId . '.' . $ext . '"');
             header('Cache-Control: private, max-age=3600');
+
+            // Support HTTP Range requests so Chrome/Edge/Safari can seek & display duration reliably
+            $rangeHeader = $_SERVER['HTTP_RANGE'] ?? '';
+            if (!$isDownload && $fileSize > 0 && preg_match('/bytes=(\d*)-(\d*)/i', $rangeHeader, $rm)) {
+                $start = $rm[1] !== '' ? (int) $rm[1] : 0;
+                $end = $rm[2] !== '' ? (int) $rm[2] : ($fileSize - 1);
+                if ($start >= $fileSize || $start > $end) {
+                    http_response_code(416);
+                    header("Content-Range: bytes */{$fileSize}");
+                    exit;
+                }
+                $end = min($end, $fileSize - 1);
+                $length = $end - $start + 1;
+                http_response_code(206);
+                header("Content-Range: bytes {$start}-{$end}/{$fileSize}");
+                header('Content-Length: ' . $length);
+                $fp = fopen($filePath, 'rb');
+                if ($fp !== false) {
+                    fseek($fp, $start);
+                    echo fread($fp, $length);
+                    fclose($fp);
+                }
+                exit;
+            }
+
+            header('Content-Length: ' . $fileSize);
             readfile($filePath);
             exit;
         }
@@ -1887,6 +1915,12 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         <div class="flex flex-wrap items-center justify-between gap-2">
                             <div class="flex flex-wrap gap-1.5 text-xs">
                                 <?php
+                                $recordingsCountInWindow = 0;
+                                foreach ($allCalls as $rcCheck) {
+                                    if (!empty($rcCheck['cloud_recording_url']) && strpos((string) $rcCheck['cloud_recording_url'], '/recordings/') === 0) {
+                                        $recordingsCountInWindow++;
+                                    }
+                                }
                                 $reportPills = [
                                     'all' => 'All Calls',
                                     'incoming' => 'Incoming',
@@ -1896,7 +1930,7 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                     'never_attended' => 'Never Attended',
                                     'not_pickup' => 'Not Pickup',
                                     'connected' => 'Connected',
-                                    'recordings' => 'Recordings',
+                                    'recordings' => 'Recordings' . ($recordingsCountInWindow > 0 ? ' (' . $recordingsCountInWindow . ')' : ''),
                                 ];
                                 foreach ($reportPills as $k => $lbl):
                                     $pillQuery = oasisBuildQuery([
@@ -1984,8 +2018,13 @@ foreach ($rtStmt->fetchAll() as $rr) {
                                                         <p class="text-[#5F6368] dark:text-slate-400 mt-0.5"><?= htmlspecialchars($call['note']) ?></p>
                                                     <?php endif; ?>
                                                     <?php if (!empty($call['cloud_recording_url']) && strpos((string) $call['cloud_recording_url'], '/recordings/') === 0): ?>
-                                                        <div class="mt-1.5">
-                                                            <audio controls preload="none" src="<?= htmlspecialchars((string) $call['cloud_recording_url']) ?>" class="h-8 max-w-[210px]"></audio>
+                                                        <div class="mt-1.5 flex items-center gap-2 flex-wrap">
+                                                            <audio controls preload="metadata" src="<?= htmlspecialchars((string) $call['cloud_recording_url']) ?>" class="h-8 max-w-[210px]"></audio>
+                                                            <a href="<?= htmlspecialchars((string) $call['cloud_recording_url']) ?>?download=1"
+                                                               class="inline-flex items-center px-2 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-[#1A73E8] hover:text-white text-[10px] font-semibold text-slate-600 dark:text-slate-300 transition"
+                                                               title="Download call recording audio">
+                                                                ⬇ Audio
+                                                            </a>
                                                         </div>
                                                     <?php endif; ?>
                                                 </td>
@@ -3136,7 +3175,9 @@ foreach ($rtStmt->fetchAll() as $rr) {
                         : (c.call_type === 'OUTGOING' ? 'bg-orange-500/15 text-[#C2410C] dark:text-[#F47F16]' : 'bg-rose-500/15 text-rose-600 dark:text-rose-400');
                     const noteHtml = c.note ? '<p class="text-[11px] text-[#5F6368] dark:text-slate-400 mt-1">' + oasisEscHtml(c.note) + '</p>' : '';
                     const dispHtml = c.disposition_tag ? '<span class="ml-1.5 px-1.5 py-0.5 rounded bg-sky-500/15 text-[#0288D1] dark:text-[#29B6F6] text-[10px] font-semibold">' + oasisEscHtml(c.disposition_tag) + '</span>' : '';
-                    const audioHtml = c.recording_url ? '<div class="mt-2"><audio controls preload="none" src="' + oasisEscHtml(c.recording_url) + '" class="h-8 w-full"></audio></div>' : '';
+                    const audioHtml = c.recording_url
+                        ? '<div class="mt-2 flex items-center gap-2"><audio controls preload="metadata" src="' + oasisEscHtml(c.recording_url) + '" class="h-8 flex-1"></audio><a href="' + oasisEscHtml(c.recording_url) + '?download=1" class="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold hover:bg-[#1A73E8] hover:text-white transition">⬇</a></div>'
+                        : '';
                     return '<div class="rounded-xl border border-[#E8EAED] dark:border-[#2D333E] bg-[#F8F9FA] dark:bg-[#13161B] p-3">'
                         + '<div class="flex items-center justify-between gap-2">'
                         + '<div><span class="px-2 py-0.5 rounded text-[10px] font-bold ' + badgeCls + '">' + oasisEscHtml(c.call_type) + '</span>' + dispHtml + '</div>'

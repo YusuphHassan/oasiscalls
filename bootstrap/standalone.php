@@ -1147,7 +1147,9 @@ class PortalEngine
                     SET agent_id = ?, client_phone = ?, normalized_phone = ?, contact_name = ?,
                         call_type = ?, duration_seconds = ?, call_timestamp = ?, sim_slot_index = ?, sim_slot_label = ?,
                         is_resolved = ?, disposition_tag = ?, note = ?, follow_up_timestamp = ?,
-                        local_recording_uri = ?, cloud_recording_url = ?, updated_at = ?
+                        local_recording_uri = COALESCE(NULLIF(?, ''), local_recording_uri),
+                        cloud_recording_url = COALESCE(NULLIF(?, ''), cloud_recording_url),
+                        updated_at = ?
                     WHERE id = ? AND tenant_id = ?
                 ")->execute([
                     $agentId,
@@ -1354,10 +1356,25 @@ class PortalEngine
             mkdir($storageRoot, 0775, true);
         }
 
-        $safeFileName = 'rec_' . (int) $callRow['id'] . '_' . substr(hash('sha256', $cleanHash . $tenantId), 0, 12) . '.' . $ext;
+        $safeBase = 'rec_' . (int) $callRow['id'] . '_' . substr(hash('sha256', $cleanHash . $tenantId), 0, 12);
+        $safeFileName = $safeBase . '.' . $ext;
         $fullPath = $storageRoot . DIRECTORY_SEPARATOR . $safeFileName;
         if (file_put_contents($fullPath, $binaryBytes) === false) {
             return [500, ['status' => 'error', 'message' => 'Failed to store recording file on server.']];
+        }
+
+        // If uploaded audio is AMR / 3GP (e.g. Cube ACR default), transcode to browser-universal MP3 when ffmpeg is available
+        if (in_array($ext, ['amr', '3gp'], true) && function_exists('exec')) {
+            $mp3Path = $storageRoot . DIRECTORY_SEPARATOR . $safeBase . '.mp3';
+            $cmd = 'ffmpeg -y -loglevel error -i ' . escapeshellarg($fullPath) . ' -acodec libmp3lame -b:a 64k ' . escapeshellarg($mp3Path) . ' 2>&1';
+            $out = [];
+            $code = 1;
+            @exec($cmd, $out, $code);
+            if ($code === 0 && is_file($mp3Path) && filesize($mp3Path) > 0) {
+                @unlink($fullPath);
+                $fullPath = $mp3Path;
+                $ext = 'mp3';
+            }
         }
 
         $playbackUrl = '/recordings/' . (int) $callRow['id'];
@@ -1368,7 +1385,8 @@ class PortalEngine
             'status' => 'ok',
             'call_id' => (int) $callRow['id'],
             'cloud_recording_url' => $playbackUrl,
-            'bytes' => strlen($binaryBytes),
+            'format' => $ext,
+            'bytes' => (int) (@filesize($fullPath) ?: strlen($binaryBytes)),
         ]];
     }
 }
