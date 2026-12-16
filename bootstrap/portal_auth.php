@@ -450,7 +450,7 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title><?= $isRegister ? 'Create Account' : 'Sign In' ?> — Oasis Technologies Call Intelligence</title>
+    <title><?= $isRegister ? 'Enroll Your Business' : 'Client & Operator Portal' ?> — Oasis Calls Managed Call Operations</title>
     <link rel="manifest" href="/manifest.json?v=4">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
@@ -498,12 +498,12 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
                         <p class="text-[11px] text-slate-300">by Oasis Technologies</p>
                     </div>
                 </div>
-                <p class="text-xs text-slate-300 leading-relaxed">Turn every staff Android SIM phone into a live cloud call analytics &amp; missed-call recovery system.</p>
+                <p class="text-xs text-slate-300 leading-relaxed">Hybrid Human + AI Call Operations managed by Oasis Technologies — we recover missed calls, audit recordings, and report daily outcomes for your business.</p>
 
                 <ul class="mt-6 space-y-2.5 text-xs text-slate-200">
-                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#29B6F6]/20 text-[#38BDF8] flex items-center justify-center font-bold">&#10003;</span>Real-time Dual-SIM Android call sync</li>
-                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#F47F16]/20 text-[#F47F16] flex items-center justify-center font-bold">&#10003;</span>QR &amp; 6-digit pairing with staff lock</li>
-                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-bold">&#10003;</span>Never Attended recovery &amp; PDF reports</li>
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#29B6F6]/20 text-[#38BDF8] flex items-center justify-center font-bold">&#10003;</span>24/7 AI + Human missed-call recovery</li>
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-[#F47F16]/20 text-[#F47F16] flex items-center justify-center font-bold">&#10003;</span>2-minute QR phone pairing with staff lock</li>
+                    <li class="flex items-center gap-2.5"><span class="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-bold">&#10003;</span>Permanent 2AM archive &amp; executive briefings</li>
                 </ul>
 
                 <div class="mt-7">
@@ -529,9 +529,9 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
         <div class="md:col-span-3 p-8 sm:p-10 flex flex-col justify-center">
             <div class="flex items-center justify-between mb-6">
                 <div>
-                    <h2 class="text-2xl font-extrabold text-[#1A1D21] dark:text-white"><?= $isRegister ? 'Create your workspace' : 'Sign in to Portal' ?></h2>
+                    <h2 class="text-2xl font-extrabold text-[#1A1D21] dark:text-white"><?= $isRegister ? 'Enroll your business' : 'Client &amp; Operator Portal' ?></h2>
                     <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                        <?= $isRegister ? 'Start tracking calls & syncing with your operational system in TZS.' : 'Enter your credentials to access your Oasis Calls workspace.' ?>
+                        <?= $isRegister ? 'Start your Free 7-Day Managed Call Audit & connect your office Android phones.' : 'Sign in to view your managed call reports, recordings, and connected phones.' ?>
                     </p>
                 </div>
                 <button type="button" onclick="toggleAuthTheme()" class="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold">
@@ -597,7 +597,7 @@ function handleOasisAuthRoutes(PortalEngine $engine, string $method, string $uri
                     </div>
 
                     <button type="submit" class="w-full rounded-xl bg-gradient-to-r from-[#29B6F6] to-[#0288D1] hover:opacity-95 py-3 text-sm font-extrabold text-white shadow-lg shadow-sky-500/20 transition">
-                        Create Account &amp; Launch Dashboard
+                        Enroll &amp; Start Free 7-Day Managed Audit
                     </button>
 
                     <?php

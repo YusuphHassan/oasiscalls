@@ -383,6 +383,38 @@ class PortalEngine
                     $p['badge'], $nowPlan,
                 ]);
             }
+        } else {
+            // One-time safe migration from legacy DIY SaaS defaults to Hybrid Managed Agency retainers
+            try {
+                $migStmt = $this->pdo->prepare("SELECT value FROM system_settings WHERE key = 'aaas_plans_migrated_v1' LIMIT 1");
+                $migStmt->execute();
+                if ((string) ($migStmt->fetchColumn() ?: '') !== '1') {
+                    $nowPlan = gmdate('Y-m-d H:i:s');
+                    $updPlan = $this->pdo->prepare("
+                        UPDATE subscription_plans
+                        SET name = ?, tagline = ?, monthly_tzs = ?, annual_tzs = ?,
+                            monthly_usd = ?, annual_usd = ?, monthly_kes = ?, annual_kes = ?,
+                            max_agents = ?, max_api_keys = ?, retention_days = ?, badge = ?, updated_at = ?
+                        WHERE code = ? AND name IN ('Starter', 'Growth', 'Enterprise')
+                    ");
+                    foreach (self::getSubscriptionPlans() as $code => $p) {
+                        $updPlan->execute([
+                            $p['name'], $p['tagline'],
+                            $p['monthly_tzs'], $p['annual_tzs'],
+                            $p['monthly_usd'], $p['annual_usd'],
+                            $p['monthly_kes'], $p['annual_kes'],
+                            $p['max_agents'], $p['max_api_keys'], $p['retention_days'],
+                            $p['badge'], $nowPlan, $code,
+                        ]);
+                    }
+                    $this->pdo->prepare("
+                        INSERT INTO system_settings (key, value, updated_at)
+                        VALUES ('aaas_plans_migrated_v1', '1', ?)
+                        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at
+                    ")->execute([$nowPlan]);
+                }
+            } catch (\Throwable $ignored) {
+            }
         }
 
         if ($seedDefault) {
@@ -562,68 +594,68 @@ class PortalEngine
         return [
             'starter' => [
                 'code' => 'starter',
-                'name' => 'Starter',
-                'tagline' => 'For solo reps & small sales teams testing local + cloud call tracking.',
-                'monthly_tzs' => 0,
-                'annual_tzs' => 0,
-                'monthly_usd' => 0,
-                'annual_usd' => 0,
-                'monthly_kes' => 0,
-                'annual_kes' => 0,
-                'max_agents' => 2,
+                'name' => 'Recovery Agent',
+                'tagline' => 'Hybrid AI + Human missed-call recovery & daily call auditing for small offices.',
+                'monthly_tzs' => 150000,
+                'annual_tzs' => 125000,
+                'monthly_usd' => 59,
+                'annual_usd' => 49,
+                'monthly_kes' => 7500,
+                'annual_kes' => 6250,
+                'max_agents' => 3,
                 'max_api_keys' => 1,
-                'retention_days' => 30,
-                'badge' => 'Free Forever',
+                'retention_days' => 90,
+                'badge' => 'Done-For-You',
                 'features' => [
-                    'Up to 2 paired Android SIM devices',
-                    'All 13 Call Analytics Reports (Today / Yesterday / Last Week)',
-                    'Automatic Never Attended missed call resolution',
-                    '30-day cloud call log retention & CSV export',
-                    '1 Read-Only Operational System API Key',
+                    'Up to 3 monitored Android business SIM phones',
+                    'Instant missed-call WhatsApp & BulkSMS customer recovery',
+                    'Daily executive call briefing delivered by OasisTech',
+                    'Permanent 2:00 AM cloud backup (90-day archive & PDFs)',
+                    'Full client portal access & staff app settings lock',
                 ],
             ],
             'growth' => [
                 'code' => 'growth',
-                'name' => 'Growth',
-                'tagline' => 'Full Telecalling CRM, Auto-Dialer, Recording Matcher & Operational API Sync.',
-                'monthly_tzs' => 75000,
-                'annual_tzs' => 60000,
-                'monthly_usd' => 29,
-                'annual_usd' => 23,
-                'monthly_kes' => 3500,
-                'annual_kes' => 2800,
-                'max_agents' => 15,
+                'name' => 'Managed Call Desk',
+                'tagline' => 'Dedicated OasisTech Call Operations Agent + AI auditing, recordings & target enforcement.',
+                'monthly_tzs' => 350000,
+                'annual_tzs' => 290000,
+                'monthly_usd' => 139,
+                'annual_usd' => 115,
+                'monthly_kes' => 17500,
+                'annual_kes' => 14500,
+                'max_agents' => 10,
                 'max_api_keys' => 5,
                 'retention_days' => 365,
                 'badge' => 'Most Popular',
                 'features' => [
-                    'Up to 15 paired Android SIM devices',
-                    'Two-way Android Auto-Dialer & CSV campaign leads',
-                    'Native Call Recording Matcher & in-app playback',
-                    'Full Operational System REST API (Calls, Reports, Leads)',
-                    'Real-time Outbound Webhooks to your ERP / CRM',
+                    'Up to 10 monitored Android business SIM phones',
+                    'Dedicated OasisTech human auditor + 24/7 AI recovery',
+                    'Call recording archive & weekly call-quality coaching notes',
+                    'Daily, weekly & monthly staff Target vs Actual enforcement',
+                    'After-hours Auto Call Redirect, 1-year archive & webhooks',
                 ],
             ],
             'enterprise' => [
                 'code' => 'enterprise',
-                'name' => 'Enterprise',
-                'tagline' => 'Unlimited devices, multi-branch teams, dedicated webhooks & priority SLA.',
-                'monthly_tzs' => 250000,
-                'annual_tzs' => 200000,
-                'monthly_usd' => 99,
-                'annual_usd' => 79,
-                'monthly_kes' => 12000,
-                'annual_kes' => 9600,
+                'name' => 'Dedicated Agency Desk',
+                'tagline' => 'Multi-branch managed call operations team, custom SLAs, ERP sync & board reporting.',
+                'monthly_tzs' => 850000,
+                'annual_tzs' => 700000,
+                'monthly_usd' => 339,
+                'annual_usd' => 279,
+                'monthly_kes' => 42500,
+                'annual_kes' => 35000,
                 'max_agents' => 999,
                 'max_api_keys' => 50,
                 'retention_days' => 3650,
-                'badge' => 'Unlimited Scale',
+                'badge' => 'Full Managed Desk',
                 'features' => [
-                    'Unlimited Android SIM devices & team branches',
-                    'Unlimited Operational System API keys & high-rate webhooks',
-                    'Custom ERP / SAP / Zoho / Odoo / Custom DB connectors',
-                    '10-year audit retention & scheduled BI exports',
-                    'Dedicated onboarding & 99.9% uptime SLA',
+                    'Unlimited monitored Android phones across all branches',
+                    'Priority OasisTech Human + AI operations desk & SLAs',
+                    'Custom ERP / Hospital / Real Estate / CRM REST integrations',
+                    '10-year compliance call & recording archive + BI exports',
+                    'Dedicated staff onboarding & 99.9% managed uptime SLA',
                 ],
             ],
         ];
